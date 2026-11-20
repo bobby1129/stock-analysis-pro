@@ -73,3 +73,33 @@ action=watchlist 的票二次深挖: 抓公告PDF/新闻正文, 输出深度逻�
 1. 低位阈值: **p60 ≤ 50** (宽口径, 位置好坏交给LLM在signal_quality里评)。
 2. 金融权重票: **不硬剔**, 收进池交给LLM判skip (避免关键词误杀)。
 3. watchlist 票: **只提示, 不自动写入**自选股文件, 报告里标注人工加。
+
+## 七、v2 升级 (2026-11-19, 针对"输出太粗不易判断"的五项改善)
+
+一期实跑问题: watchlist通胀(9只里7只⭐, LLM判medium过松无区分度)、文字重复数字缺失、无买入条件、无跨天记忆、不看大盘脸色。v2 对应五改:
+
+### A. 强制排名 + watchlist限额
+- LLM 每票新增 **score(0-100综合分)**: 信号质量0-40 + 长期价值0-40 + 位置/当日量价配合0-20 (rubric写入prompt)。
+- Python侧对 action=watchlist 的票按 score 降序, **每日限额≤3只** (极端行情日≤2只), 超额的降级 observe 并标 `capped_from: watchlist`。
+- 排序: action组内按 score 降序。限额在Python侧执行(LLM逐票独立判定无法感知全局), LLM的action规则兜底保留。
+
+### B. 数据行替代文字堆 (模板层)
+- 每票一行关键数字chips: 涨幅/换手/量比/市值/PE/p60分位 (富化数据已有, 只是没展示)。
+- LLM文字压缩: catalyst.summary + reason 各一句话, value_logic 一句话; 不再三段重复。
+
+### C. 买入条件 entry_trigger
+- LLM 新增输出 `entry_trigger`: 明确的下一步动作条件(如"缩量回踩MA10企稳介入"/"放量突破X元追"), watchlist/observe 必填, skip 可空。≤40字。
+
+### D. 跨天追踪 + 历史watchlist战绩
+- 富化新增现价(price, 腾讯index3, 已打印验证000977=47.04); review_history落盘候选增加 `price` 字段。
+- 扫描时回看近20个交易日落盘记录: 每票标注 `times`(第N次入池) / `first_date` / `since_first_pct`(首推以来涨跌%), 模板显示"第N次入池·首推以来+X%"。
+- 汇总 **历史watchlist战绩**: 近20日所有曾判watchlist的票(不含当日), 批量拉现价对比首推价 → win/total胜率 + 平均涨幅 + 逐票明细(模板小表)。旧记录无price的跳过。
+- 注意: 战绩只用"首推日价格→今日价格", 不取中间路径; 首推价缺失(旧数据)不计入分母。
+
+### E. 大盘环境门控
+- 7f在7e(极端行情)之后运行, 读 `result.extreme.triggered`: 触发日 watchlist限额 3→2, 板块头部加"⚠️极端行情日, 信号打折"标注。
+
+### 兼容性
+- prompt变更 → input_hash变化 → 旧缓存自然失效重判(缓存按hash匹配, 无需迁移)。
+- 旧落盘记录无price字段: 跨天追踪降级(只显示入池次数, 不算涨幅)。
+- LLM失败降级不变(纯数据行); 新增字段解析失败给默认值(score=0→排最后, entry_trigger空)。

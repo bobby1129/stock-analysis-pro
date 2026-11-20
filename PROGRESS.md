@@ -1,4 +1,18 @@
 
+## ✅ 机会扫描v2：强制排名+数字chips+买入条件+跨天战绩+极端门控 (2026-11-19)
+
+- 动机: 一期实跑输出"太粗不易判断"(用户反馈)。诊断五点: ①watchlist通胀(11-19日9只里7只⭐, 无区分度) ②三段LLM文字互相重复、已采集的换手/量比/市值/PE没展示 ③止步于"进自选"无买入条件 ④无跨天记忆(同票反复入池不标注、推荐质量无从校准) ⑤极端行情日照常推票不打折。
+- 设计先行: `OPPORTUNITY_SCAN_DESIGN.md` §七 v2升级(五改A-E), 用户确认"先按建议改, 明天看完再说"。
+- A. 强制排名+限额: LLM新增score(0-100, rubric=信号0-40+价值0-40+位置量价0-20写入prompt; prompt同时收紧strong判据"必须稀缺"); Python侧watchlist按score降序限额≤3只(极端日≤2), 超额降observe标`capped_from`, 排序改action组内score降序。
+- B. 数字chips: 富化新增price(腾讯index3, 已打印验证000977=47.04对昨收51.27); 模板每票一行chips(涨幅红绿/换手/量比/市值/PE/p60分位); reason与value_logic合并为一行。
+- C. 买入条件: LLM新增`entry_trigger`(≤40字可执行条件, 禁止"逢低买入"空话), 模板蓝色🎯条展示。
+- D. 跨天追踪+战绩: review_history落盘候选含price; `_annotate_track`回看近20交易日标times/first_date/since_first_pct(模板"第N次入池·首推以来+X%"); `_watchlist_performance`输出历史watchlist战绩表(首推价→现价, 胜率+均幅+逐票明细), 旧记录无price自动跳过。
+- E. 极端门控: 7f读`result.extreme.triggered`, 触发日限额3→2 + 板块头部橙色banner"极端行情日信号打折"。
+- 实测(11-19缓存重判): 9只票score分布35~73有区分度; 7只watchlist被限额压到3只(华天73/易天73/耐科73), 洛阳钼业68、浪潮65等降observe标"限额降级"; entry_trigger全部具体可执行("缩量回踩MA10企稳介入"等)。模板冒烟三种数据(v2全字段/旧结构无score/空)渲染通过, 浏览器快照核对chips/战绩表/banner无误。
+- 修复: v2模板初版误用`"%.1f".format(x)`(Jinja2输出字面量, PROGRESS 11-18已记录过同类坑), 改`"%.1f" % x`; `perf.items`撞dict内置方法改`perf['items']`; chips字段加`is defined`防御旧数据。
+- 文档同步: OPPORTUNITY_SCAN_DESIGN.md §七 / AGENTS.md(新增机会扫描v2条目+模板坑记录)。
+- 待观察: 明日(11-20)18:30 cron首跑v2, 验证限额/score区分度/entry_trigger质量; 战绩表需积累带price的落盘数据后才有内容。
+
 ## ✅ 新机会扫描上线：短期信号×长期价值 (2026-11-18)
 
 - 动机: 复盘报告只对持仓票做thesis验证, 用户提出对点火首放/新进TOP50的低位股也梳理逻辑寻找新机会——短期信号为导火索, 最终找长期值得投资的票。

@@ -41,6 +41,9 @@ MAX_NEW_TOP50 = 10   # A类上限
 P60_LOW = 50         # B类低位阈值 (2026-11-18决议: 宽口径)
 MAX_NEWS = 4         # 每票新闻标题数
 MAX_ANN = 4          # 每票公告标题数
+MAX_WATCHLIST = 3        # v2-A: watchlist每日限额 (极端日2)
+MAX_WATCHLIST_EXTREME = 2
+TRACK_DAYS = 20          # v2-D: 跨天追踪/战绩回看窗口(交易日)
 
 _ACTIONS = ("watchlist", "observe", "skip")
 _SIGNALS = ("strong", "medium", "weak")
@@ -173,6 +176,7 @@ def _batch_tencent(codes):
                         return None
 
                 out[parts[2]] = {
+                    "price": _f(3),
                     "change_pct": _f(32), "turnover": _f(38),
                     "total_mv": _f(45), "pb": _f(46),
                     "volume_ratio": _f(49), "pe": _f(52),
@@ -190,7 +194,7 @@ def _enrich(cands, date_yyyymmdd, verbose=True):
     tx = _batch_tencent(codes)
     for c in cands:
         t = tx.get(c["code"], {})
-        for k in ("change_pct", "turnover", "total_mv", "pb", "volume_ratio", "pe"):
+        for k in ("change_pct", "turnover", "total_mv", "pb", "volume_ratio", "pe", "price"):
             if c.get(k) is None and t.get(k) is not None:
                 c[k] = t[k]
 
@@ -261,15 +265,17 @@ _JUDGE_TMPL = '''你是A股机会研究助手。一只未持仓的票今天出�
 {news}
 
 请输出:
-1. catalyst: 催化归因。type三选一: announcement(公告驱动)/news(新闻驱动)/none(无明显消息, 纯资金行为); summary一句话(≤40字)说明为什么今天放量
-2. signal_quality: 短期信号质量 strong/medium/weak。考量: 放量位置(p60低+首放更好)、是否一字板买不进、涨幅是否已透支、巨量绿柱风险、大盘放量日权重票自然进榜属弱信号
+1. catalyst: 催化归因。type三选一: announcement(公告驱动)/news(新闻驱动)/none(无明显消息, 纯资金行为); summary一句话(≤30字)说明为什么今天放量
+2. signal_quality: 短期信号质量 strong/medium/weak。考量: 放量位置(p60低+首放更好)、是否一字板买不进、涨幅是否已透支、巨量绿柱风险、大盘放量日权重票自然进榜属弱信号。strong必须稀缺——只有"低位首放+催化明确+当日量价配合好"才够格, 拿不准就给medium或weak
 3. value_rating: 长期投资价值 high/medium/low/unclear。考量: 行业空间与景气度、主营竞争地位、估值(PE/PB)合理性、市值体量。仅凭标题信息无法判断时给unclear, 不要编造
-4. value_logic: 长期逻辑一句话(≤50字), value_rating为high/medium时必填, 其他可空
-5. action: watchlist(短期信号+长期价值双好, 建议加入自选跟踪)/observe(单边好, 继续观察)/skip(双弱或纯炒作无长期价值, 放弃)。规则: signal_quality≥medium且value_rating≥medium→watchlist; 单边好→observe; 其余→skip
-6. reason: 建议理由一句话(≤40字)
+4. value_logic: 长期逻辑一句话(≤40字), value_rating为high/medium时必填, 其他可空
+5. score: 0-100综合分(整数), 用于同批候选排序。打分标准: 短期信号0-40分(strong=30-40, medium=15-29, weak=0-14) + 长期价值0-40分(high=30-40, medium=15-29, low/unclear=0-14) + 位置与量价配合0-20分(p60低位+温和放量=15-20; 高位滞涨/巨量分歧/一字板=0-5)
+6. entry_trigger: 明确的买入触发条件(≤40字), watchlist/observe必填, skip可空。要可执行可验证, 例如"缩量回踩MA10企稳介入"/"放量突破前高X.XX元跟进"/"待业绩预告落地后评估"。禁止空话(如"逢低买入")
+7. action: watchlist(短期信号+长期价值双好, 建议加入自选跟踪)/observe(单边好, 继续观察)/skip(双弱或纯炒作无长期价值, 放弃)。规则: signal_quality≥medium且value_rating≥medium→watchlist; 单边好→observe; 其余→skip
+8. reason: 建议理由一句话(≤40字), 不要重复催化摘要的措辞
 
 严格输出JSON对象, 无其他文字:
-{{"catalyst":{{"type":"none","summary":"..."}},"signal_quality":"medium","value_rating":"medium","value_logic":"...","action":"observe","reason":"..."}}'''
+{{"catalyst":{{"type":"none","summary":"..."}},"signal_quality":"medium","value_rating":"medium","value_logic":"...","score":50,"entry_trigger":"...","action":"observe","reason":"..."}}'''
 
 
 def _fmt_num(v, suffix=""):
@@ -307,6 +313,15 @@ def _build_prompt(c):
         concepts="、".join(c.get("concepts") or []) or "(无)",
         announcements=ann, news=news,
     )
+
+
+def _clamp_score(v):
+    """v2-A: score解析失败/越界归0-100, 无法解析给0(排最后)"""
+    try:
+        s = float(v)
+        return max(0, min(100, int(round(s))))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _cache_path(date_yyyymmdd):
@@ -358,6 +373,8 @@ def _judge_one(c, cache, verbose=True):
         "signal_quality": obj.get("signal_quality") if obj.get("signal_quality") in _SIGNALS else "weak",
         "value_rating": obj.get("value_rating") if obj.get("value_rating") in _VALUES else "unclear",
         "value_logic": str(obj.get("value_logic", ""))[:100],
+        "score": _clamp_score(obj.get("score")),
+        "entry_trigger": str(obj.get("entry_trigger", ""))[:80],
         "action": obj.get("action") if obj.get("action") in _ACTIONS else "skip",
         "reason": str(obj.get("reason", ""))[:80],
     }
@@ -372,6 +389,92 @@ def _judge_one(c, cache, verbose=True):
         print(f"  🔭 {c.get('name')}: [{judge['action']}] 信号{judge['signal_quality']}/"
               f"价值{judge['value_rating']} — {judge['reason']}")
     return judge
+
+
+# ── v2-D: 跨天追踪 + 历史watchlist战绩 ──
+
+def _load_track_history(date_yyyymmdd):
+    """回看近TRACK_DAYS个交易日落盘记录, 返回 {code: [{date, price, action, name}]} (不含当日)"""
+    out = {}
+    try:
+        from analysis.review_history import load_recent
+        for rec in load_recent(0, before=date_yyyymmdd)[-TRACK_DAYS:]:
+            d = (rec.get("date") or "").replace("-", "")
+            scan = rec.get("opportunity_scan") or {}
+            for c in scan.get("candidates") or []:
+                code = c.get("code")
+                if not code:
+                    continue
+                out.setdefault(code, []).append({
+                    "date": d, "price": c.get("price"),
+                    "action": (c.get("judge") or {}).get("action"),
+                    "name": c.get("name", ""),
+                })
+    except Exception:
+        pass
+    for v in out.values():
+        v.sort(key=lambda x: x["date"])
+    return out
+
+
+def _annotate_track(cands, history):
+    """每票标注入池次数/首推日期/首推以来涨跌% (旧记录无price则涨幅为None)"""
+    for c in cands:
+        h = history.get(c["code"])
+        if not h:
+            c["times"] = 1
+            continue
+        c["times"] = len(h) + 1
+        first = h[0]
+        c["first_date"] = first.get("date")
+        fp, cp = first.get("price"), c.get("price")
+        if fp and cp:
+            c["since_first_pct"] = round((cp - fp) / fp * 100, 2)
+
+
+def _watchlist_performance(date_yyyymmdd, verbose=True):
+    """历史watchlist战绩: 近TRACK_DAYS日曾判watchlist的票(不含当日), 首推价→今日现价。
+    返回 {win, total, avg_pct, items:[{code,name,first_date,first_price,now_price,pct}]}"""
+    try:
+        from analysis.review_history import load_recent
+        recs = load_recent(0, before=date_yyyymmdd)[-TRACK_DAYS:]
+    except Exception:
+        return None
+    first_map = {}   # code -> {date, price, name} 只记最早一次watchlist
+    for rec in recs:
+        d = (rec.get("date") or "").replace("-", "")
+        for c in (rec.get("opportunity_scan") or {}).get("candidates") or []:
+            j = c.get("judge") or {}
+            if j.get("action") != "watchlist":
+                continue
+            code = c.get("code")
+            if not code or c.get("price") is None:
+                continue
+            if code not in first_map or d < first_map[code]["date"]:
+                first_map[code] = {"date": d, "price": c["price"], "name": c.get("name", "")}
+    if not first_map:
+        return None
+    codes = list(first_map.keys())
+    tx = _batch_tencent(codes)
+    items, wins = [], 0
+    for code, info in first_map.items():
+        now_price = (tx.get(code) or {}).get("price")
+        if not now_price or not info["price"]:
+            continue
+        pct = round((now_price - info["price"]) / info["price"] * 100, 2)
+        items.append({"code": code, "name": info["name"], "first_date": info["date"],
+                      "first_price": info["price"], "now_price": now_price, "pct": pct})
+        if pct > 0:
+            wins += 1
+    items.sort(key=lambda x: -x["pct"])
+    if not items:
+        return None
+    perf = {"win": wins, "total": len(items),
+            "avg_pct": round(sum(i["pct"] for i in items) / len(items), 2),
+            "items": items}
+    if verbose:
+        print(f"  🔭 历史watchlist战绩: {perf['win']}/{perf['total']} 上涨, 平均{perf['avg_pct']:+.2f}%")
+    return perf
 
 
 # ── 主入口 ──
@@ -389,7 +492,8 @@ def collect_candidates(date_yyyymmdd, verbose=True):
 
 
 def attach_opportunity(result, verbose=True):
-    """daily_report.run() 7f步挂载。result['opportunity_scan'] = {date, candidates}, 每票带judge。
+    """daily_report.run() 7f步挂载。result['opportunity_scan'] = {date, candidates, ...}, 每票带judge。
+    v2: watchlist限额(A) + score排序(A) + 跨天追踪(D) + 历史战绩(D) + 极端日门控(E)。
     任何异常降级不抛出。"""
     date = result.get("date") or datetime.now().strftime("%Y%m%d")
     try:
@@ -409,14 +513,45 @@ def attach_opportunity(result, verbose=True):
                 degraded = True
             c["judge"] = judge
             c.pop("_date", None)
-        # 排序: watchlist > observe > skip, 同级A类优先
+
+        # v2-E: 极端行情日门控 (7e已在7f前运行)
+        extreme_day = bool((result.get("extreme") or {}).get("triggered"))
+        cap = MAX_WATCHLIST_EXTREME if extreme_day else MAX_WATCHLIST
+
+        # v2-A: watchlist限额 — 按score降序保留前cap只, 超额降observe
+        wl = sorted([c for c in cands if (c.get("judge") or {}).get("action") == "watchlist"],
+                    key=lambda c: -(c["judge"].get("score") or 0))
+        for c in wl[cap:]:
+            c["judge"]["action"] = "observe"
+            c["judge"]["capped_from"] = "watchlist"
+        if verbose and len(wl) > cap:
+            demoted = "、".join(c.get("name", "") for c in wl[cap:])
+            print(f"  🔭 watchlist限额{cap}: {demoted} 降为observe")
+
+        # v2-D: 跨天追踪标注
+        try:
+            _annotate_track(cands, _load_track_history(date))
+        except Exception as e:
+            if verbose:
+                print(f"  ⚠️ 跨天追踪失败(降级): {e}")
+
+        # 排序: watchlist > observe > skip, 组内score降序 (v2-A); score缺失(降级票)排组尾
         order = {"watchlist": 0, "observe": 1, "skip": 2}
         cands.sort(key=lambda c: (
             order.get((c.get("judge") or {}).get("action"), 3),
+            -((c.get("judge") or {}).get("score") or 0),
             0 if c["source"] == "new_top50" else 1,
             -(c.get("amount") or 0),
         ))
-        result["opportunity_scan"] = {"date": date, "candidates": cands}
+        scan = {"date": date, "candidates": cands,
+                "extreme_day": extreme_day, "watchlist_cap": cap}
+        # v2-D: 历史watchlist战绩 (批量行情已缓存友好, 失败降级None)
+        try:
+            scan["history_perf"] = _watchlist_performance(date, verbose=verbose)
+        except Exception as e:
+            if verbose:
+                print(f"  ⚠️ 历史战绩计算失败(降级): {e}")
+        result["opportunity_scan"] = scan
         if degraded:
             result["opportunity_degraded"] = True
     except Exception as e:

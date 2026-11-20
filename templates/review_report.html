@@ -129,10 +129,25 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 .opp-badge.observe { background: #fff6e5; color: #9c640c; border: 1px solid #eed9a0; }
 .opp-badge.skip { background: #f0f0f0; color: #999; }
 .opp-src { display: inline-block; font-size: 10px; color: #667; background: #eef2ff; border-radius: 5px; padding: 2px 6px; }
+.opp-score { display: inline-block; font-size: 11px; font-weight: 700; color: #4a5fc1; background: #eef2ff; border: 1px solid #cdd7f5; border-radius: 6px; padding: 1px 7px; }
+.opp-track { display: inline-block; font-size: 10px; color: #7a5a00; background: #fff6e5; border-radius: 5px; padding: 2px 6px; }
+.opp-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.opp-chip { font-size: 10px; color: #666; background: #f7f8fa; border: 1px solid #eee; border-radius: 4px; padding: 1px 6px; white-space: nowrap; }
+.opp-chip b { font-weight: 600; }
+.opp-chip.up b { color: #e74c3c; } .opp-chip.down b { color: #27ae60; }
 .opp-meta { font-size: 11px; color: #999; margin-top: 3px; }
 .opp-reason { font-size: 12px; color: #555; line-height: 1.6; margin-top: 4px; }
 .opp-value { font-size: 11px; color: #8a5a00; line-height: 1.5; margin-top: 2px; }
+.opp-trigger { font-size: 11px; color: #1d5c8a; line-height: 1.5; margin-top: 3px; background: #f0f7fd; border-left: 3px solid #a8cceb; border-radius: 0 5px 5px 0; padding: 3px 8px; }
+.opp-capped { display: inline-block; font-size: 10px; color: #999; background: #f0f0f0; border-radius: 5px; padding: 1px 6px; }
 .opp-note { font-size: 11px; color: #aaa; padding: 6px 16px 12px; }
+.opp-extreme-banner { font-size: 11px; font-weight: 600; color: #9c4a0c; background: #fdf3e0; border: 1px solid #eed9a0; border-radius: 6px; margin: 8px 16px 2px; padding: 5px 10px; }
+.opp-perf { padding: 8px 16px 4px; }
+.opp-perf .perf-title { font-size: 12px; font-weight: 600; color: #555; margin-bottom: 4px; }
+.opp-perf table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.opp-perf th { color: #999; font-weight: 400; text-align: right; padding: 3px 4px; border-bottom: 1px solid #eee; }
+.opp-perf td { text-align: right; padding: 3px 4px; border-bottom: 1px solid #f7f7f7; color: #444; }
+.opp-perf th:first-child, .opp-perf td:first-child { text-align: left; }
 .ex-hist-table { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 4px; }
 .ex-hist-table th { color: #999; font-weight: 400; text-align: right; padding: 3px 4px; border-bottom: 1px solid #eed9b0; }
 .ex-hist-table td { text-align: right; padding: 3px 4px; border-bottom: 1px solid #f5ead5; color: #444; }
@@ -604,7 +619,7 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 </div>
 {% endif %}
 
-{# ── 🔭 新机会扫描 (OPPORTUNITY_SCAN_DESIGN.md, 条件渲染) ── #}
+{# ── 🔭 新机会扫描 (OPPORTUNITY_SCAN_DESIGN.md v2, 条件渲染) ── #}
 {% set opp = data.opportunity_scan %}
 {% if opp and opp.candidates %}
 {% set action_name = {'watchlist': '⭐ 进自选', 'observe': '👀 观察', 'skip': '✗ 放弃'} %}
@@ -613,6 +628,7 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 {% set cat_name = {'announcement': '📢公告', 'news': '📰新闻', 'none': '💸纯资金'} %}
 <div class="section">
 <div class="section-title">🔭 新机会扫描（短期信号 × 长期价值）</div>
+{% if opp.extreme_day %}<div class="opp-extreme-banner">⚠️ 今日为极端行情日，异动信号普遍失真，watchlist 限额已收紧至 {{ opp.watchlist_cap }} 只，建议整体打折看待</div>{% endif %}
 {% for c in opp.candidates %}
 {% set j = c.judge %}
 {% if j and j.action != 'skip' %}
@@ -620,13 +636,23 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 <div class="opp-head">
 <span class="opp-name">{{ c.name }}<span style="font-size:11px;color:#999;font-weight:400;">({{ c.code }})</span></span>
 <span class="opp-badge {{ j.action }}">{{ action_name.get(j.action, j.action) }}</span>
+{% if j.score %}<span class="opp-score">{{ j.score }}分</span>{% endif %}
+{% if j.capped_from %}<span class="opp-capped">限额降级</span>{% endif %}
 {% if c.source == 'new_top50' %}<span class="opp-src">新进TOP50</span>{% else %}<span class="opp-src">点火首放·{{ c.event_name }}</span>{% endif %}
-{% set cp = c.change_pct %}
-{% if cp is not none %}<span style="font-size:12px;font-weight:600;color:{{ '#e74c3c' if cp > 0 else '#27ae60' if cp < 0 else '#999' }};">{{ "{:+.2f}%".format(cp) }}</span>{% endif %}
+{% if c.times and c.times > 1 %}<span class="opp-track">第{{ c.times }}次入池{% if c.since_first_pct is not none %} · 首推以来{{ "{:+.1f}%".format(c.since_first_pct) }}{% endif %}</span>{% endif %}
 </div>
-<div class="opp-meta">信号{{ sig_name.get(j.signal_quality, j.signal_quality) }} · 价值{{ val_name.get(j.value_rating, j.value_rating) }} · {% if j.catalyst %}{{ cat_name.get(j.catalyst.type, '') }}{% if j.catalyst.summary %} {{ j.catalyst.summary }}{% endif %}{% endif %}{% if c.p60 is not none %} · 60日分位{{ "{:.0f}".format(c.p60) }}{% endif %}</div>
-<div class="opp-reason">{{ j.reason }}</div>
-{% if j.value_logic %}<div class="opp-value">📌 长期逻辑: {{ j.value_logic }}</div>{% endif %}
+<div class="opp-chips">
+{% set cp = c.change_pct if c.change_pct is defined else none %}
+{% if cp is not none %}<span class="opp-chip {{ 'up' if cp > 0 else 'down' if cp < 0 else '' }}">涨幅 <b>{{ "{:+.2f}%".format(cp) }}</b></span>{% endif %}
+{% if c.turnover is defined and c.turnover is not none %}<span class="opp-chip">换手 <b>{{ "%.1f%%" % c.turnover }}</b></span>{% endif %}
+{% if c.volume_ratio is defined and c.volume_ratio is not none %}<span class="opp-chip">量比 <b>{{ "%.1f" % c.volume_ratio }}</b></span>{% endif %}
+{% if c.total_mv is defined and c.total_mv is not none %}<span class="opp-chip">市值 <b>{{ "%.0f" % c.total_mv }}亿</b></span>{% endif %}
+{% if c.pe is defined and c.pe is not none and c.pe > 0 %}<span class="opp-chip">PE <b>{{ "%.0f" % c.pe }}</b></span>{% endif %}
+{% if c.p60 is defined and c.p60 is not none %}<span class="opp-chip">60日分位 <b>{{ "%.0f" % c.p60 }}</b></span>{% endif %}
+</div>
+<div class="opp-meta">信号{{ sig_name.get(j.signal_quality, j.signal_quality) }} · 价值{{ val_name.get(j.value_rating, j.value_rating) }} · {% if j.catalyst %}{{ cat_name.get(j.catalyst.type, '') }}{% if j.catalyst.summary %} {{ j.catalyst.summary }}{% endif %}{% endif %}</div>
+<div class="opp-reason">{{ j.reason }}{% if j.value_logic %}　<span style="color:#8a5a00;">📌 {{ j.value_logic }}</span>{% endif %}</div>
+{% if j.entry_trigger %}<div class="opp-trigger">🎯 买入条件: {{ j.entry_trigger }}</div>{% endif %}
 </div>
 {% endif %}
 {% endfor %}
@@ -643,7 +669,19 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 {% endfor %}
 </details>
 {% endif %}
-<div class="opp-note">入池: 新进TOP50(≤10) + 点火首放低位p60≤50(补至15) ｜ ⭐进自选仅为提示, 需人工加入 ｜ {% if data.opportunity_degraded %}⚠️ 部分票LLM判定降级{% endif %}</div>
+{% set perf = opp.history_perf %}
+{% if perf and perf['items'] %}
+<div class="opp-perf">
+<div class="perf-title">📈 历史watchlist战绩（近20日首推→今日）: <span style="color:{{ '#e74c3c' if perf.avg_pct > 0 else '#27ae60' }}">{{ perf.win }}/{{ perf.total }}上涨 · 平均{{ "{:+.2f}%".format(perf.avg_pct) }}</span></div>
+<table>
+<tr><th>股票</th><th>首推日</th><th>首推价</th><th>现价</th><th>涨跌</th></tr>
+{% for it in perf['items'] %}
+<tr><td>{{ it.name }}({{ it.code }})</td><td>{{ it.first_date[4:6] }}-{{ it.first_date[6:] }}</td><td>{{ "%.2f" % it.first_price }}</td><td>{{ "%.2f" % it.now_price }}</td><td style="color:{{ '#e74c3c' if it.pct > 0 else '#27ae60' if it.pct < 0 else '#999' }};font-weight:600;">{{ "{:+.2f}%".format(it.pct) }}</td></tr>
+{% endfor %}
+</table>
+</div>
+{% endif %}
+<div class="opp-note">入池: 新进TOP50(≤10) + 点火首放低位p60≤50(补至15) ｜ watchlist每日限额{{ opp.watchlist_cap or 3 }}只(按综合分排序, 超额降观察) ｜ ⭐进自选仅为提示, 需人工加入 ｜ {% if data.opportunity_degraded %}⚠️ 部分票LLM判定降级{% endif %}</div>
 </div>
 {% endif %}
 

@@ -132,10 +132,13 @@ def _extract_opportunity(data: dict) -> dict:
             "code": c.get("code"), "name": c.get("name"),
             "source": c.get("source"), "event_name": c.get("event_name"),
             "change_pct": c.get("change_pct"), "p60": c.get("p60"),
+            "price": c.get("price"),   # v2-D: 跨天追踪/历史战绩需要首推日价格
             "amount": c.get("amount"), "amount_w": c.get("amount_w"),
             "judge": c.get("judge"),
         })
-    return {"date": scan.get("date"), "candidates": cands}
+    return {"date": scan.get("date"), "candidates": cands,
+            "extreme_day": scan.get("extreme_day"),
+            "watchlist_cap": scan.get("watchlist_cap")}
 
 
 def _calc_amount_vs_ma20(total_amount, date: str):
