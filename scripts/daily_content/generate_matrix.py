@@ -16,6 +16,7 @@ import os, sys, json
 for k in ['HTTPS_PROXY','https_proxy','HTTP_PROXY','http_proxy']: os.environ.pop(k, None)
 sys.path.insert(0, os.path.expanduser('~/stock-analysis-pro'))
 sys.path.insert(0, os.path.expanduser('~/stock-analysis-pro/scripts/daily_content'))
+import requests
 import akshare as ak
 import pandas as pd
 from datetime import datetime, timedelta
@@ -46,11 +47,70 @@ def trading_date():
     return d.strftime('%Y年%m月%d日'), d.strftime('%Y%m%d')
 
 
+def _fetch_ths_concept_fund_flow():
+    """Custom fetcher for THS concept fund flow (bypasses akshare column mismatch bug 2026-11-30)
+    THS now returns 11 columns including 当前价(元); akshare expects 11 but with different names.
+    Returns DataFrame with columns matching generate_matrix.py expectations."""
+    import io
+    from bs4 import BeautifulSoup
+    import py_mini_racer
+    from akshare.stock_feature.stock_fund_flow import _get_file_content_ths
+    
+    js_code = py_mini_racer.MiniRacer()
+    js_content = _get_file_content_ths('ths.js')
+    js_code.eval(js_content)
+    v_code = js_code.call('v')
+    headers = {
+        'Accept': 'text/html, */*; q=0.01',
+        'hexin-v': v_code,
+        'Host': 'data.10jqka.com.cn',
+        'Referer': 'http://data.10jqka.com.cn/funds/gnzjl/',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'X-Requested-With': 'XMLHttpRequest',
+    }
+    # Get page count
+    url = 'http://data.10jqka.com.cn/funds/gnzjl/field/tradezdf/order/desc/ajax/1/free/1/'
+    r = requests.get(url, headers=headers)
+    soup = BeautifulSoup(r.text, features='lxml')
+    raw_page = soup.find(name='span', attrs={'class': 'page_info'}).text
+    page_num = int(raw_page.split('/')[1])
+    
+    # Fetch all pages
+    big_df = pd.DataFrame()
+    for page in range(1, page_num + 1):
+        js_code = py_mini_racer.MiniRacer()
+        js_content = _get_file_content_ths('ths.js')
+        js_code.eval(js_content)
+        v_code = js_code.call('v')
+        headers['hexin-v'] = v_code
+        url_p = f'http://data.10jqka.com.cn/funds/gnzjl/field/tradezdf/order/desc/page/{page}/ajax/1/free/1/'
+        r = requests.get(url_p, headers=headers)
+        dfs = pd.read_html(io.StringIO(r.text))
+        if dfs:
+            big_df = pd.concat([big_df, dfs[0]], ignore_index=True)
+    
+    # Rename columns to match generate_matrix.py expectations
+    col_map = {
+        '涨跌幅': '行业-涨跌幅',
+        '涨跌幅.1': '领涨股-涨跌幅',
+        '流入资金(亿)': '流入资金',
+        '流出资金(亿)': '流出资金',
+        '净额(亿)': '净额',
+    }
+    big_df = big_df.rename(columns=col_map)
+    # 涨跌幅列带%号字符串(如'8.37%'), akshare原生会清洗, 自定义抓取必须自己去掉,
+    # 否则下游 to_numeric 全变NaN → 四象限全0 (2026-11-30实际发生的bug)
+    for c in ['行业-涨跌幅', '领涨股-涨跌幅']:
+        if c in big_df.columns:
+            big_df[c] = big_df[c].astype(str).str.rstrip('%').str.replace('--', '', regex=False)
+    return big_df
+
+
 def fetch_data():
     """全量概念: 主力四单资金(同花顺官方口径) + 全口径总额/主动净额(akshare gnzjl)
     净额/留存率 = 主力口径(超大单+大单); 总额/能量 = 全口径(活跃度基准);
     主动净额 = 全口径净额(主动买-主动卖), 用于背离信号"""
-    df = ak.stock_fund_flow_concept(symbol="即时")
+    df = _fetch_ths_concept_fund_flow()
     for c in ['流入资金','流出资金','净额','行业-涨跌幅','公司家数','领涨股-涨跌幅']:
         df[c] = pd.to_numeric(df[c], errors='coerce')
     df = df[~df['行业'].apply(is_bucket_concept)].copy()
@@ -421,7 +481,7 @@ def gen_p0(df, date_cn, med):
 </style></head>
 <body>
   <div class="header">
-    <span class="kicker">盘后情报局 · 资金意图矩阵 0/4</span>
+    <span class="kicker">盘后情报局 · 资金意图矩阵</span>
     <div class="title">资金<span class="gold">全景图</span></div>
     <div class="sub">{date_cn} 收盘 ｜ {total}个活跃板块（成交&gt;20亿）按 价格×主力资金 分四象限</div>
   </div>
@@ -554,11 +614,9 @@ def main():
         print(f'  {z}: 候选{len(zones[z])}个, 显示前{min(len(zones[z]), N_PER_ZONE)}条, 其中NEW {n_new}条')
 
     from playwright.sync_api import sync_playwright
-    pages = [(f'matrix_p0_{date_key}', gen_p0(df, date_cn, med)),
-             (f'matrix_p1_{date_key}', gen_p1(zones, date_cn, med, prev_zones)),
-             (f'matrix_p2_{date_key}', gen_p2(zones, date_cn, med, prev_zones)),
-             (f'matrix_p3_{date_key}', gen_p3(zones, date_cn, med, prev_zones)),
-             (f'matrix_p4_{date_key}', gen_p4(zones, date_cn, med, prev_zones))]
+    # 2026-11-28: p1-p4四榜下线(成交量/净流入与板块容量相关, 信息量不足), 仅保留p0全景。
+    # gen_p1~p4/zone_content/缓存逻辑保留未删, 如需恢复把四行加回pages即可。
+    pages = [(f'matrix_p0_{date_key}', gen_p0(df, date_cn, med))]
     with sync_playwright() as p:
         browser = p.chromium.launch()
         context = browser.new_context(viewport={'width':1080,'height':1920}, device_scale_factor=2)

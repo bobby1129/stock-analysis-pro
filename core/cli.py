@@ -168,7 +168,10 @@ def main():
             data = run_review(date=args.date, verbose=not args.json and not args.html)
             if args.html:
                 from core.html_renderer import render
-                path = render(data, "review_report")
+                from datetime import datetime as _dt
+                # 文件名用报告数据日期(YYYYMMDD), 不再依赖html_renderer的symbol兜底(unknown)
+                _fname = f"review_report_{data.get('date') or _dt.now().strftime('%Y%m%d')}_{_dt.now().strftime('%H%M')}.html"
+                path = render(data, "review_report", filename=_fname)
                 print(path)
             elif args.json:
                 print(json.dumps(data, ensure_ascii=False, indent=2))
