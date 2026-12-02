@@ -97,6 +97,8 @@ def save_from_result(data: dict) -> str:
         "verification": data.get("verification"),           # S5: 昨日断言/提示验证结果+命中率
         "extreme": data.get("extreme") or {"triggered": False, "triggers": [], "analysis": None},  # S6
         "opportunity_scan": _extract_opportunity(data),     # 7f 新机会扫描(OPPORTUNITY_SCAN_DESIGN.md)
+        "market_regime": data.get("market_regime") or {"quiet": True, "signals": [], "playbook": None},  # 7g 市场温度计(MARKET_REGIME_DESIGN.md)
+        "index_events": data.get("index_events") or {"events": []},  # 7h 名单事件(INDEX_EVENTS_DESIGN.md)
     }
 
     # 保留后续步骤可能已写入的字段(同日重跑时不覆盖非空值)

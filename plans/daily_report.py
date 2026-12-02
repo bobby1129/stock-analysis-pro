@@ -1010,6 +1010,25 @@ def run(date=None, verbose=True):
             print(f"  ⚠️ 机会扫描模块失败(不影响报告): {e}", file=sys.stderr)
         result['opportunity_degraded'] = True
 
+    # 7g. 市场温度计·状态切换检测 (MARKET_REGIME_DESIGN.md §五; 纯规则零token; 失败降级不阻塞)
+    try:
+        from analysis.market_regime import attach_regime
+        attach_regime(result, verbose=verbose)
+    except Exception as e:
+        if verbose:
+            print(f"  ⚠️ 市场温度计模块失败(不影响报告): {e}", file=sys.stderr)
+        result['market_regime'] = {'date': result.get('date'), 'quiet': True, 'degraded': str(e),
+                                   'playbook': None, 'playbook_text': '', 'signals': [], 'n_families': 0}
+
+    # 7h. 名单事件监控 (INDEX_EVENTS_DESIGN.md; 指数调样/港股通/风险警示, 纯规则零token; 失败降级不阻塞)
+    try:
+        from analysis.index_events import attach_index_events
+        attach_index_events(result, verbose=verbose)
+    except Exception as e:
+        if verbose:
+            print(f"  ⚠️ 名单事件模块失败(不影响报告): {e}", file=sys.stderr)
+        result['index_events'] = {'date': result.get('date'), 'events': [], 'degraded': str(e)}
+
     # 8. 复盘数据落盘 (cache/review_history/YYYYMMDD.json, 供情绪时序/研判验证/极端对照)
     try:
         from analysis.review_history import save_from_result

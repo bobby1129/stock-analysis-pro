@@ -165,6 +165,37 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 <div class="time">{{ data.fetch_time }}</div>
 </div>
 
+{# ── 🌡 市场温度计·顶部banner (7g, 条件渲染: 仅有信号时; 明细在报告末尾) ── #}
+{% set regime = data.market_regime|default({}) %}
+{% if regime and not regime.quiet|default(true) %}
+{% set pb_style = {'panic': ('#8e2f22', '恐慌宣泄'), 'ignition': ('#1e7a3c', '底部点火'), 'euphoria': ('#b7791f', '顶部亢奋'), 'bleed': ('#4a5568', '阴跌失血'), 'multi': ('#7b3fa0', '多信号切换')} %}
+<div style="margin:10px;border-radius:12px;overflow:hidden;">
+<div style="background:{{ pb_style.get(regime.playbook, ('#c0392b', ''))[0] if regime.playbook else '#c0392b' }};color:#fff;padding:10px 16px;">
+<span style="font-size:15px;font-weight:700;">🌡 市场温度计{% if regime.playbook %} · ⚡{{ pb_style.get(regime.playbook, ('', regime.playbook))[1] }}{% else %} · {{ regime.n_families|default(0) }}族信号触发{% endif %}</span>
+</div>
+{% if regime.playbook_text %}<div style="background:#fff;border:1px solid #eee;border-top:none;border-radius:0 0 12px 12px;padding:8px 16px;font-size:12px;color:#444;line-height:1.6;">{{ regime.playbook_text }}<span style="color:#8a919e;font-size:11px;">　明细见报告末尾 🌡 区块</span></div>{% endif %}
+</div>
+{% endif %}
+
+{# ── 📋 名单事件告警 (7h, 条件渲染: 指数调样/港股通/风险警示命中持仓自选) ── #}
+{% set iev = data.index_events|default({}) %}
+{% if iev and iev.events %}
+<div style="margin:10px;border-radius:12px;overflow:hidden;border:1px solid #d8b4fe;">
+<div style="background:#7b2ff7;color:#fff;padding:10px 16px;">
+<span style="font-size:15px;font-weight:700;">📋 名单事件 · {{ iev.events|length }}条命中持仓/自选</span>
+</div>
+<div style="background:#faf5ff;padding:8px 16px 10px;">
+{% for e in iev.events %}
+<div style="font-size:12px;line-height:1.7;margin:4px 0;padding-left:8px;border-left:3px solid {{ '#a02020' if e.level == 'alert' else '#c890f0' }};">
+<span style="font-weight:700;color:#4a1a80;">{{ e.name }}</span>
+<span style="color:#8a919e;font-size:11px;">[{{ '名单生效' if e.channel == 'diff' else '新闻预警' }}]</span><br>
+<span style="color:#444;">{{ e.text }}</span>
+</div>
+{% endfor %}
+</div>
+</div>
+{% endif %}
+
 {# ── ⚠️ 顶部警示区 (S4/F1, 条件渲染: 仅weakened/invalid_risk的票) ── #}
 {% set tc = data.thesis_checks|default({}) %}
 {% set alert_stocks = [] %}
@@ -639,7 +670,7 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 {% if j.score %}<span class="opp-score">{{ j.score }}分</span>{% endif %}
 {% if j.capped_from %}<span class="opp-capped">限额降级</span>{% endif %}
 {% if c.source == 'new_top50' %}<span class="opp-src">新进TOP50</span>{% else %}<span class="opp-src">点火首放·{{ c.event_name }}</span>{% endif %}
-{% if c.times and c.times > 1 %}<span class="opp-track">第{{ c.times }}次入池{% if c.since_first_pct is not none %} · 首推以来{{ "{:+.1f}%".format(c.since_first_pct) }}{% endif %}</span>{% endif %}
+{% if c.times and c.times > 1 %}<span class="opp-track">第{{ c.times }}次入池{% if c.since_first_pct is defined and c.since_first_pct is not none %} · 首推以来{{ "%+.1f"|format(c.since_first_pct|float) }}%{% endif %}</span>{% endif %}
 </div>
 <div class="opp-chips">
 {% set cp = c.change_pct if c.change_pct is defined else none %}
@@ -900,6 +931,29 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 {% endfor %}
 </div>
 </details>
+</div>
+{% endif %}
+
+{# ── 🌡 市场温度计·详情 (7g: 触发=信号明细; 静默=一行; 降级=标注) ── #}
+{% set regime2 = data.market_regime|default({}) %}
+{% if regime2 %}
+<div class="section" style="margin-top:12px;">
+<div class="section-title">🌡 市场温度计</div>
+{% if regime2.degraded is defined and regime2.degraded %}
+<div style="padding:6px 16px 12px;font-size:12px;color:#999;">检测降级: {{ regime2.degraded }}</div>
+{% elif regime2.quiet %}
+<div style="padding:6px 16px 12px;font-size:12px;color:#8a919e;">无状态切换信号</div>
+{% else %}
+<div style="padding:0 16px 12px;">
+{% for s in regime2.signals %}
+<div style="font-size:12px;line-height:1.7;margin:4px 0;">
+<span style="font-weight:700;color:{{ '#c0392b' if s.level == 'alert' else '#b7791f' if s.level == 'warn' else '#2c6fbb' }};">{{ '🔴' if s.level == 'alert' else '🟡' if s.level == 'warn' else '🔵' }} {{ s.name }}</span>
+<span style="color:#8a919e;font-size:11px;margin-left:4px;">[{{ s.family }}]</span><br>
+<span style="color:#555;">{{ s.detail }}</span>
+</div>
+{% endfor %}
+</div>
+{% endif %}
 </div>
 {% endif %}
 
