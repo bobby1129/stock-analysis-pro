@@ -133,9 +133,11 @@ def build_series(verbose=False):
         if sz:
             r['etf_shares'] = r.get('etf_shares', 0) + sum(sz.values())
 
-    # 成交额口径: extras优先(THS指数K线), review_history兜底
+    # 成交额口径: review_history优先(新浪实时指数, 当日收盘后即终版准确);
+    # market_extras(THS指数K线)仅作历史日兜底——THS当日K线可能未终版偏低
+    # (2026-12-02实测: 18:30 fetch_today抓到17439亿, 终版18182亿, 差743亿)
     for date, r in rows.items():
-        if r.get('amount') is None and r.get('amount_rh') is not None:
+        if r.get('amount_rh') is not None:
             r['amount'] = r['amount_rh']
 
     # 3. IV
@@ -552,6 +554,63 @@ def judge_resonance(sigs, rows, i):
     return (None, None)
 
 
+# ================= 当日实际数值快照 =================
+
+def build_values(rows, i):
+    """当日8信号族底层指标实际数值(附对比基准), 静默日也输出。
+    单位: amount/margin=亿, etf=亿份, iv/basis=百分点。"""
+    r = rows[i]
+    vals = {'date': r['date']}
+    amt = r.get('amount')
+    if amt is not None:
+        ma5 = _ma(rows, i, 'amount', 5)
+        box = [rows[j].get('amount') for j in range(max(0, i - TH['step_box_days']), i)]
+        box = [b for b in box if b is not None]
+        vals['amount'] = {'v': round(amt),
+                          'ma5': round(ma5) if ma5 else None,
+                          'box_min': round(min(box)) if box else None,
+                          'box_max': round(max(box)) if box else None}
+    if r.get('up') is not None:
+        vals['breadth'] = {'up': r.get('up'), 'down': r.get('down'),
+                           'limit_up': r.get('limit_up'), 'limit_down': r.get('limit_down'),
+                           'lianban': r.get('lianban')}
+    if r.get('iv') is not None:
+        ivs = [rows[j].get('iv') for j in range(max(0, i - TH['iv_pct_window']), i)
+               if rows[j].get('iv') is not None]
+        vals['iv'] = {'v': round(r['iv'], 1), 'pctile': _pctile(ivs, r['iv']),
+                      'term_slope': (round(r['iv_term_slope'], 1)
+                                     if r.get('iv_term_slope') is not None else None)}
+    if r.get('margin') is not None:
+        prev = _prev_vals(rows, i, 'margin', 1)
+        vals['margin'] = {'v': round(r['margin']),
+                          'delta': round(r['margin'] - prev[0]) if prev else None}
+    else:
+        # 两融T+1: 当日报告时当天数据未公布, 回退最近可得值并标注其日期
+        for j in range(i - 1, -1, -1):
+            if rows[j].get('margin') is not None:
+                pv = _prev_vals(rows, j, 'margin', 1)
+                vals['margin'] = {'v': round(rows[j]['margin']), 'asof': rows[j]['date'],
+                                  'delta': round(rows[j]['margin'] - pv[0]) if pv else None}
+                break
+    if r.get('basis_pct') is not None:
+        prev = _prev_vals(rows, i, 'basis_pct', 1)
+        vals['basis'] = {'v': round(r['basis_pct'], 2),
+                         'delta': round(r['basis_pct'] - prev[0], 2) if prev else None}
+    if r.get('etf_shares') is not None:
+        prev = _prev_vals(rows, i, 'etf_shares', 1)
+        vals['etf'] = {'v': round(r['etf_shares'], 1),
+                       'delta': round(r['etf_shares'] - prev[0], 1) if prev else None}
+    else:
+        # ETF份额T+1(上交所当日清算后才出): 回退最近可得值并标注其日期
+        for j in range(i - 1, -1, -1):
+            if rows[j].get('etf_shares') is not None:
+                pv = _prev_vals(rows, j, 'etf_shares', 1)
+                vals['etf'] = {'v': round(rows[j]['etf_shares'], 1), 'asof': rows[j]['date'],
+                               'delta': round(rows[j]['etf_shares'] - pv[0], 1) if pv else None}
+                break
+    return vals
+
+
 # ================= 主入口 =================
 
 def detect_day(rows, i, state=None):
@@ -579,6 +638,7 @@ def detect_day(rows, i, state=None):
         'playbook_text': playbook_text,
         'n_families': len({s['family'] for s in sigs}),
         'state_snapshot': state.get('vol_step_pending'),
+        'values': build_values(rows, i),
     }
     if playbook:
         state['recent_playbook'] = {'date': rows[i]['date'], 'playbook': playbook}
@@ -635,6 +695,7 @@ def attach_regime(result, verbose=False):
             'signals': [{'family': s['family'], 'name': s['name'],
                          'level': s['level'], 'detail': s['detail']} for s in res['signals']],
             'state_snapshot': res.get('state_snapshot'),
+            'values': (res or {}).get('values'),
         }
         if verbose:
             if res['quiet']:

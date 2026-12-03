@@ -186,10 +186,15 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 </div>
 <div style="background:#faf5ff;padding:8px 16px 10px;">
 {% for e in iev.events %}
-<div style="font-size:12px;line-height:1.7;margin:4px 0;padding-left:8px;border-left:3px solid {{ '#a02020' if e.level == 'alert' else '#c890f0' }};">
+{% set is_bad = e.level == 'alert' or e.action in ('调出', '风险警示', '立案调查', '退市风险', '港股通调出') %}
+{% set badge_bg = '#a02020' if is_bad else '#7b2ff7' %}
+{% set chan_label = '中证官方名单' if e.channel == 'diff' else '新闻预警' %}
+<div style="font-size:12px;line-height:1.7;margin:4px 0;padding-left:8px;border-left:3px solid {{ '#a02020' if is_bad else '#c890f0' }};">
 <span style="font-weight:700;color:#4a1a80;">{{ e.name }}</span>
-<span style="color:#8a919e;font-size:11px;">[{{ '名单生效' if e.channel == 'diff' else '新闻预警' }}]</span><br>
-<span style="color:#444;">{{ e.text }}</span>
+{% if e.action %}<span style="display:inline-block;font-size:10px;font-weight:700;color:#fff;background:{{ badge_bg }};border-radius:4px;padding:1px 6px;margin-left:6px;">{{ e.action }}</span>{% endif %}
+<span style="color:#8a919e;font-size:11px;">[{{ chan_label }}{% if e.eff_date %} · 生效{{ e.eff_date }}{% elif e.date %} · {{ e.date }}{% endif %}]</span><br>
+<span style="color:#444;">{{ e.summary|default(e.text) }}</span>
+{% if e.channel == 'rss' and e.title %}<br><span style="color:#a8adba;font-size:10px;">来源: {{ e.title }}</span>{% endif %}
 </div>
 {% endfor %}
 </div>
@@ -934,7 +939,7 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 </div>
 {% endif %}
 
-{# ── 🌡 市场温度计·详情 (7g: 触发=信号明细; 静默=一行; 降级=标注) ── #}
+{# ── 🌡 市场温度计·详情 (7g: 触发=信号明细; 静默=一行; 降级=标注; 数值快照始终展示) ── #}
 {% set regime2 = data.market_regime|default({}) %}
 {% if regime2 %}
 <div class="section" style="margin-top:12px;">
@@ -942,9 +947,9 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 {% if regime2.degraded is defined and regime2.degraded %}
 <div style="padding:6px 16px 12px;font-size:12px;color:#999;">检测降级: {{ regime2.degraded }}</div>
 {% elif regime2.quiet %}
-<div style="padding:6px 16px 12px;font-size:12px;color:#8a919e;">无状态切换信号</div>
+<div style="padding:6px 16px 6px;font-size:12px;color:#8a919e;">无状态切换信号</div>
 {% else %}
-<div style="padding:0 16px 12px;">
+<div style="padding:0 16px 6px;">
 {% for s in regime2.signals %}
 <div style="font-size:12px;line-height:1.7;margin:4px 0;">
 <span style="font-weight:700;color:{{ '#c0392b' if s.level == 'alert' else '#b7791f' if s.level == 'warn' else '#2c6fbb' }};">{{ '🔴' if s.level == 'alert' else '🟡' if s.level == 'warn' else '🔵' }} {{ s.name }}</span>
@@ -952,6 +957,40 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 <span style="color:#555;">{{ s.detail }}</span>
 </div>
 {% endfor %}
+</div>
+{% endif %}
+{% set vals = regime2['values']|default({}) %}
+{% if vals and (vals.amount or vals.breadth or vals.iv or vals.margin or vals.basis or vals.etf) %}
+<div style="padding:4px 16px 12px;">
+<div style="font-size:11px;color:#8a919e;margin-bottom:4px;">当日各项实际数值：</div>
+<div style="display:flex;flex-wrap:wrap;gap:6px;">
+{% set amt = vals.amount|default({}) %}
+{% if amt.v is defined and amt.v is not none %}
+<span style="font-size:11px;background:#f5f7fa;border-radius:6px;padding:3px 8px;color:#333;">成交额 <b>{{ "{:,}".format(amt.v) }}亿</b>{% if amt.ma5 %} <span style="color:#8a919e;">5日均{{ "{:,}".format(amt.ma5) }}</span>{% endif %}{% if amt.box_min and amt.box_max %} <span style="color:#8a919e;">20日箱[{{ "{:,}".format(amt.box_min) }}~{{ "{:,}".format(amt.box_max) }}]</span>{% endif %}</span>
+{% endif %}
+{% set br = vals.breadth|default({}) %}
+{% if br.up is defined and br.up is not none %}
+<span style="font-size:11px;background:#f5f7fa;border-radius:6px;padding:3px 8px;color:#333;">宽度 <b style="color:#c0392b;">{{ br.up }}↑</b>/<b style="color:#1e7a3c;">{{ br.down|default('—') }}↓</b>{% if br.limit_up is not none %} 涨停{{ br.limit_up }}{% endif %}{% if br.limit_down is not none %} 跌停{{ br.limit_down }}{% endif %}{% if br.lianban %} 最高{{ br.lianban }}板{% endif %}</span>
+{% endif %}
+{% set iv = vals.iv|default({}) %}
+{% if iv.v is defined and iv.v is not none %}
+{% set ivpos = '高位' if iv.pctile and iv.pctile >= 70 else '偏高' if iv.pctile and iv.pctile >= 50 else '偏低' if iv.pctile and iv.pctile >= 30 else '低位' if iv.pctile is defined and iv.pctile is not none else '' %}
+<span title="隐含波动率(IV)：期权市场对未来波动的预期。分位=当前IV在近40个交易日中的位置，越高期权越贵(越利于卖方收租)。斜率=近月IV−远月IV，正常为正挂(远月更贵)。" style="font-size:11px;background:#f5f7fa;border-radius:6px;padding:3px 8px;color:#333;cursor:help;">科创50隐波(IV) <b>{{ iv.v }}%</b>{% if iv.pctile is defined and iv.pctile is not none %} <span style="color:#8a919e;">近40日{{ "%.0f"|format(iv.pctile) }}%分位·{{ ivpos }}</span>{% endif %}{% if iv.term_slope is not none %} <span style="color:#8a919e;">斜率{{ "%+.1f"|format(iv.term_slope) }}</span>{% endif %}</span>
+{% endif %}
+{% set mg = vals.margin|default({}) %}
+{% if mg.v is defined and mg.v is not none %}
+<span title="两融余额：全市场融资融券余额(亿元)，反映杠杆资金活跃度。增加=杠杆资金入场，减少=去杠杆。数据T+1公布(显示截至最近可得交易日)。" style="font-size:11px;background:#f5f7fa;border-radius:6px;padding:3px 8px;color:#333;cursor:help;">两融余额 <b>{{ "{:,}".format(mg.v) }}亿</b>{% if mg.delta is not none %} <span style="color:{{ '#c0392b' if mg.delta > 0 else '#1e7a3c' }};">{{ "%+d"|format(mg.delta) }}</span>{% endif %}{% if mg.asof %} <span style="color:#8a919e;">截至{{ mg.asof[5:] }}</span>{% endif %}</span>
+{% endif %}
+{% set bs = vals.basis|default({}) %}
+{% if bs.v is defined and bs.v is not none %}
+{% set bside = '升水' if bs.v > 0 else '贴水' %}
+<span title="沪深300股指期货(IF)主力合约相对现货指数的价差。贴水=期货价低于现货(市场偏谨慎/对冲盘多)，升水=期货价高于现货。昨比=较前一交易日的变化，贴水急速加深往往伴随避险情绪。" style="font-size:11px;background:#f5f7fa;border-radius:6px;padding:3px 8px;color:#333;cursor:help;">IF期指{{ bside }} <b>{{ "%.2f"|format(bs.v|abs) }}%</b>{% if bs.delta is not none %} <span style="color:#8a919e;">昨比{{ "%+.2f"|format(bs.delta) }}</span>{% endif %}</span>
+{% endif %}
+{% set et = vals.etf|default({}) %}
+{% if et.v is defined and et.v is not none %}
+<span title="沪市四大宽基ETF(50/300/500/科创50)合计份额(亿份)。份额单日大增常是疑似国家队/机构托底信号(A股特色反向指标)。数据T+1(上交所当日清算后公布，显示截至最近可得交易日)。" style="font-size:11px;background:#f5f7fa;border-radius:6px;padding:3px 8px;color:#333;cursor:help;">宽基ETF份额 <b>{{ "%.0f"|format(et.v) }}亿份</b>{% if et.delta is not none %} <span style="color:{{ '#c0392b' if et.delta > 0 else '#1e7a3c' }};">{{ "%+.1f"|format(et.delta) }}</span>{% endif %}{% if et.asof %} <span style="color:#8a919e;">截至{{ et.asof[5:] }}</span>{% endif %}</span>
+{% endif %}
+</div>
 </div>
 {% endif %}
 </div>
