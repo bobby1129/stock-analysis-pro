@@ -685,6 +685,15 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 {% if c.total_mv is defined and c.total_mv is not none %}<span class="opp-chip">市值 <b>{{ "%.0f" % c.total_mv }}亿</b></span>{% endif %}
 {% if c.pe is defined and c.pe is not none and c.pe > 0 %}<span class="opp-chip">PE <b>{{ "%.0f" % c.pe }}</b></span>{% endif %}
 {% if c.p60 is defined and c.p60 is not none %}<span class="opp-chip">60日分位 <b>{{ "%.0f" % c.p60 }}</b></span>{% endif %}
+{% set fin = c.fin if c.fin is defined else none %}
+{% if fin %}
+{% if fin.loss %}<span class="opp-chip" style="color:#c0392b;border-color:#f2b8ae;">⚠️ 净利亏损({{ fin.period[2:4] }}{{ {'03':'Q1','06':'Q2','09':'Q3','12':'年报'}.get(fin.period[4:6], '') }})</span>
+{% elif fin.cash_ratio is not none %}{% if fin.ocf is not none and fin.ocf < 0 %}<span class="opp-chip" style="color:#c0392b;border-color:#f2b8ae;">⚠️ 净现比 <b>{{ "%.2f" % fin.cash_ratio }}</b> 现金流为负</span>{% else %}<span class="opp-chip {{ 'warn' if fin.cash_ratio < 1 else '' }}" {% if fin.cash_ratio < 1 %}style="color:#9c640c;border-color:#eed9a0;"{% endif %}>净现比 <b>{{ "%.2f" % fin.cash_ratio }}</b></span>{% endif %}{% endif %}
+{% if fin.np_yoy is not none %}<span class="opp-chip {{ 'up' if fin.np_yoy > 0 else 'down' if fin.np_yoy < 0 else '' }}">净利同比 <b>{{ "{:+.0f}%".format(fin.np_yoy) }}</b></span>{% endif %}
+{% if fin.gross_margin is not none %}<span class="opp-chip">毛利率 <b>{{ "%.0f%%" % fin.gross_margin }}</b></span>{% endif %}
+{% if fin.debt_ratio is not none and fin.debt_ratio > 70 %}<span class="opp-chip" style="color:#c0392b;border-color:#f2b8ae;">⚠️ 负债率{{ "%.0f" % fin.debt_ratio }}%</span>{% endif %}
+{% if fin.gw_ratio is not none and fin.gw_ratio > 30 %}<span class="opp-chip" style="color:#c0392b;border-color:#f2b8ae;">⚠️ 商誉/净资产{{ "%.0f" % fin.gw_ratio }}%</span>{% endif %}
+{% endif %}
 </div>
 <div class="opp-meta">信号{{ sig_name.get(j.signal_quality, j.signal_quality) }} · 价值{{ val_name.get(j.value_rating, j.value_rating) }} · {% if j.catalyst %}{{ cat_name.get(j.catalyst.type, '') }}{% if j.catalyst.summary %} {{ j.catalyst.summary }}{% endif %}{% endif %}</div>
 <div class="opp-reason">{{ j.reason }}{% if j.value_logic %}　<span style="color:#8a5a00;">📌 {{ j.value_logic }}</span>{% endif %}</div>

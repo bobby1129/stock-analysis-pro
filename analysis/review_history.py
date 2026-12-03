@@ -135,6 +135,7 @@ def _extract_opportunity(data: dict) -> dict:
             "source": c.get("source"), "event_name": c.get("event_name"),
             "change_pct": c.get("change_pct"), "p60": c.get("p60"),
             "price": c.get("price"),   # v2-D: 跨天追踪/历史战绩需要首推日价格
+            "fin": c.get("fin"),       # 2026-12-04: 盈利质量快照(净现比/毛利率/净利同比等, 报告期见period)
             "amount": c.get("amount"), "amount_w": c.get("amount_w"),
             "judge": c.get("judge"),
         })

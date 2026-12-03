@@ -103,3 +103,24 @@ action=watchlist 的票二次深挖: 抓公告PDF/新闻正文, 输出深度逻�
 - prompt变更 → input_hash变化 → 旧缓存自然失效重判(缓存按hash匹配, 无需迁移)。
 - 旧落盘记录无price字段: 跨天追踪降级(只显示入池次数, 不算涨幅)。
 - LLM失败降级不变(纯数据行); 新增字段解析失败给默认值(score=0→排最后, entry_trigger空)。
+
+## 八、财务质量维度 (2026-12-04)
+
+一期价值判定只有行情面(PE/PB/市值/位置)+主营+新闻标题, 缺盈利质量维度。新增**净现比/毛利率/净利同比+负债率/商誉红旗**, 抓"纸面利润 vs 真金白银"背离。
+
+### 数据源与口径
+- `collectors/fin_quality.py` — akshare `stock_financial_abstract`(东财财务摘要), 单票约0.8秒, ≤15只/天约12秒。持久缓存 `data/stock_fin_quality.json` TTL 90天(财务数据季度更新, git不提交)。
+- 字段(取最新报告期, 期间列降序第一列): `np_attr`归母净利润(元) / `ocf`经营现金流量净额(元) / `cash_ratio`净现比 / `np_yoy`归母净利同比(%) / `gross_margin`毛利率(%) / `debt_ratio`资产负债率(%) / `gw_ratio`商誉÷净资产(%) / `period`报告期YYYYMMDD。
+- **净现比口径**(2026-12-04确认): 用 **经营现金流/归母净利润**(现金含量比, ≥1利润有现金支撑), 不用倒数。⚠东财预计算行"经营活动净现金/归属母公司的净利润"在净利<0期间为NaN(欧菲光实测), 故自行计算控制负值口径: 净利≤0 → `loss=True`+cash_ratio=None(亏损时比率无意义); 净利>0但现金流<0 → 比率为负, 展示⚠"现金流为负"(最有价值信号)。
+- 毛利率跨行业绝对值不可比(白酒90% vs 制造20%都正常), prompt明确要求LLM结合主营所处行业判断, 不设固定阈值。
+- 红旗阈值: 负债率>70%⚠️ / 商誉净资产比>30%⚠️ / 净现比<1橙色提示。正常票不显示负债率/商誉chip(降噪)。
+
+### 接入点
+- `_enrich()` 增 `c["fin"]` 字段(采集失败降级留空不阻塞); review_history `_extract_opportunity` 落盘含fin(跨天可查当期财务快照)。
+- prompt行情快照后新增【财务质量】行(`_fmt_fin`格式化), value_rating rubric加"盈利质量与成长性"考量; prompt变更→旧缓存hash失效自然重判。
+- 模板chips行追加: 净现比(负值红色⚠/＜1橙色)/净利同比(红涨绿跌)/毛利率/负债率⚠️/商誉⚠️/亏损⚠️(带报告期如26Q3)。
+- ⚠模板坑(2026-12-04踩): jinja内 `"{:+.0f}%" % x` 报incomplete format, `%%`转义报not all arguments converted, 须用 `"{:+.0f}%".format(x)`(与既有"%.1f" % x坑不同——带%字面量的format串在jinja中只能用.format不能用%运算符)。
+
+### 局部重算验证(不全量重跑)
+`scripts/oneoff_recompute_opp_20261203.py` — 只重算指定日期报告的机会扫描section拼回原HTML(输出*_fixed.html): 候选/价格/p60复用落盘review_history, 换手/量比/市值/PE/入池次数从原HTML chips正则回补(行情是当日口径不重抓), fin走collector实抓(报告期数据补跑口径一致), LLM重判+限额+排序同attach_opportunity逻辑, 历史战绩表沿用原HTML。⚠section定位必须用`<div class="section-title">🔭 新机会扫描`(CSS注释里也有同名字样, 用纯文本定位会错切出3个区块)。
+12-03实跑效果: 普源精电73→55分(watchlist→observe, 净现比-0.67现金流为负), 英方软件58→37(watchlist→observe, 亏损), 神州数码三红旗全亮(净现比-3.50/负债率83%/毛利率3%); 方正科技(净利同比+276%)/长飞光纤(+1205%)升入watchlist。

@@ -231,6 +231,16 @@ def _enrich(cands, date_yyyymmdd, verbose=True):
             if verbose:
                 print(f"  ⚠️ 主营采集失败(降级): {e}")
 
+    # 盈利质量(净现比/毛利率/净利同比等, 东财财务摘要, 持久缓存TTL90天) — 2026-12-04
+    try:
+        from collectors.fin_quality import get_or_fetch_fin_quality
+        fq = get_or_fetch_fin_quality([c["code"] for c in cands], verbose=False)
+        for c in cands:
+            if c["code"] in fq:
+                c["fin"] = fq[c["code"]]
+    except Exception as e:
+        if verbose:
+            print(f"  ⚠️ 盈利质量采集失败(降级): {e}")
     # 公告/新闻标题 (东财, 同daily_report链路)
     try:
         from plans.daily_report import fetch_announcements, fetch_stock_news
@@ -257,6 +267,7 @@ _JUDGE_TMPL = '''你是A股机会研究助手。一只未持仓的票今天出�
 【股票】{name}({code})
 【信号来源】{source_desc}
 【行情快照】涨幅{change_pct}% | 换手{turnover}% | 量比{volume_ratio} | 60日位置分位{p60} | 250日位置分位{p250} | PE {pe} | PB {pb} | 总市值{total_mv}亿
+【财务质量】{fin_desc}
 【主营业务】{business}
 【概念标签】{concepts}
 【今日公告标题】
@@ -267,7 +278,7 @@ _JUDGE_TMPL = '''你是A股机会研究助手。一只未持仓的票今天出�
 请输出:
 1. catalyst: 催化归因。type三选一: announcement(公告驱动)/news(新闻驱动)/none(无明显消息, 纯资金行为); summary一句话(≤30字)说明为什么今天放量
 2. signal_quality: 短期信号质量 strong/medium/weak。考量: 放量位置(p60低+首放更好)、是否一字板买不进、涨幅是否已透支、巨量绿柱风险、大盘放量日权重票自然进榜属弱信号。strong必须稀缺——只有"低位首放+催化明确+当日量价配合好"才够格, 拿不准就给medium或weak
-3. value_rating: 长期投资价值 high/medium/low/unclear。考量: 行业空间与景气度、主营竞争地位、估值(PE/PB)合理性、市值体量。仅凭标题信息无法判断时给unclear, 不要编造
+3. value_rating: 长期投资价值 high/medium/low/unclear。考量: 行业空间与景气度、主营竞争地位、估值(PE/PB)合理性、市值体量、盈利质量与成长性(净现比<1或亏损/现金流为负=利润含金量差, 净利同比反映成长; 毛利率须结合所处行业判断, 不设固定阈值——白酒90%与制造业20%都正常, 高毛利提示定价权/技术含量)。仅凭标题信息无法判断时给unclear, 不要编造
 4. value_logic: 长期逻辑一句话(≤40字), value_rating为high/medium时必填, 其他可空
 5. score: 0-100综合分(整数), 用于同批候选排序。打分标准: 短期信号0-40分(strong=30-40, medium=15-29, weak=0-14) + 长期价值0-40分(high=30-40, medium=15-29, low/unclear=0-14) + 位置与量价配合0-20分(p60低位+温和放量=15-20; 高位滞涨/巨量分歧/一字板=0-5)
 6. entry_trigger: 明确的买入触发条件(≤40字), watchlist/observe必填, skip可空。要可执行可验证, 例如"缩量回踩MA10企稳介入"/"放量突破前高X.XX元跟进"/"待业绩预告落地后评估"。禁止空话(如"逢低买入")
@@ -285,6 +296,43 @@ def _fmt_num(v, suffix=""):
         return f"{float(v):.1f}{suffix}"
     except (TypeError, ValueError):
         return "—"
+
+
+def _fmt_period(p):
+    """20260930 → 26Q3"""
+    try:
+        y, m = str(p)[2:4], str(p)[4:6]
+        q = {"03": "Q1", "06": "Q2", "09": "Q3", "12": "年报"}.get(m, m)
+        return f"{y}{q}"
+    except Exception:
+        return str(p or "")
+
+
+def _fmt_fin(c):
+    """财务质量描述行 (2026-12-04, 数据源collectors/fin_quality)。
+    净现比口径: 净利>0才算比率; 净利>0但现金流<0=⚠利润无现金支撑; 亏损=无比率意义。"""
+    fin = c.get("fin")
+    if not fin:
+        return "(无财务数据)"
+    parts = [f"报告期{_fmt_period(fin.get('period'))}"]
+    if fin.get("loss"):
+        parts.append("归母净利润: 亏损⚠️(净现比无意义)")
+    elif fin.get("cash_ratio") is not None:
+        ocf_neg = (fin.get("ocf") or 0) < 0
+        cr = fin["cash_ratio"]
+        if ocf_neg:
+            parts.append(f"净现比{cr}(经营现金流为负⚠️利润无现金支撑)")
+        else:
+            parts.append(f"净现比{cr}({'利润现金支撑好' if cr >= 1 else '现金流弱于利润'})")
+    if fin.get("np_yoy") is not None:
+        parts.append(f"归母净利同比{fin['np_yoy']:+.1f}%")
+    if fin.get("gross_margin") is not None:
+        parts.append(f"毛利率{fin['gross_margin']:.1f}%")
+    if fin.get("debt_ratio") is not None and fin["debt_ratio"] > 70:
+        parts.append(f"资产负债率{fin['debt_ratio']:.0f}%⚠️偏高")
+    if fin.get("gw_ratio") is not None and fin["gw_ratio"] > 30:
+        parts.append(f"商誉/净资产{fin['gw_ratio']:.0f}%⚠️减值风险")
+    return " | ".join(parts)
 
 
 def _build_prompt(c):
@@ -309,6 +357,7 @@ def _build_prompt(c):
         p60=_fmt_num(c.get("p60")), p250=_fmt_num(c.get("p250")),
         pe=_fmt_num(c.get("pe")), pb=_fmt_num(c.get("pb")),
         total_mv=_fmt_num(c.get("total_mv")),
+        fin_desc=_fmt_fin(c),
         business=(c.get("business") or "(未知)")[:150],
         concepts="、".join(c.get("concepts") or []) or "(无)",
         announcements=ann, news=news,
