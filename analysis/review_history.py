@@ -137,9 +137,12 @@ def _extract_opportunity(data: dict) -> dict:
             "price": c.get("price"),   # v2-D: 跨天追踪/历史战绩需要首推日价格
             "fin": c.get("fin"),       # 2026-12-04: 盈利质量快照(净现比/毛利率/净利同比等, 报告期见period)
             "amount": c.get("amount"), "amount_w": c.get("amount_w"),
+            "coarse_score": c.get("coarse_score"),   # v3(2026-12-17): 粗筛分+分项, 试运行校准权重用
+            "coarse_detail": c.get("coarse_detail"),
             "judge": c.get("judge"),
         })
     return {"date": scan.get("date"), "candidates": cands,
+            "funnel": scan.get("funnel"),   # v3: 漏斗统计(否决/硬筛死因, 试运行观测)
             "extreme_day": scan.get("extreme_day"),
             "watchlist_cap": scan.get("watchlist_cap")}
 

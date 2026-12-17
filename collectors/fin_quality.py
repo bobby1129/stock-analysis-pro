@@ -107,11 +107,36 @@ def _fetch_one(code):
             cash_ratio = round(ocf / np_attr, 2)
         elif np_attr <= 0:
             loss = True
+    # v3硬筛(2026-12-17, OPPORTUNITY_SCAN_DESIGN §9.4): 最近年报净现比 —
+    # 净现比"最新报告期 OR 最近年报"二选一通过, 对冲单季现金流季节波动误杀
+    cash_ratio_ann = None
+    ann_period = None
+    for p in periods:                        # 期间降序, 找最近1231年报期
+        if str(p).endswith('1231'):
+            ann_period = p
+            break
+    if ann_period is not None:
+        ann_np = ann_ocf = None
+        for row_name, key in (('归母净利润', 'np_attr'), ('经营现金流量净额', 'ocf')):
+            if row_name not in idx.index:
+                continue
+            r = idx.loc[row_name]
+            if isinstance(r, pd.DataFrame):
+                r = r.iloc[0]
+            v = r.get(ann_period)
+            if pd.notna(v):
+                if key == 'np_attr':
+                    ann_np = float(v)
+                else:
+                    ann_ocf = float(v)
+        if ann_np is not None and ann_np > 0 and ann_ocf is not None:
+            cash_ratio_ann = round(ann_ocf / ann_np, 2)
     gw, eq = raw.get('_goodwill'), raw.get('_equity')
     gw_ratio = round(gw / eq * 100, 1) if (gw and eq and eq > 0) else None
     return {
         'np_attr': np_attr, 'ocf': ocf,
         'cash_ratio': cash_ratio, 'loss': loss,
+        'cash_ratio_ann': cash_ratio_ann, 'ann_period': ann_period,
         'np_yoy': raw.get('np_yoy'), 'gross_margin': raw.get('gross_margin'),
         'debt_ratio': raw.get('debt_ratio'), 'gw_ratio': gw_ratio,
         'period': period,
@@ -124,7 +149,8 @@ def get_or_fetch_fin_quality(codes, verbose=True):
     out, need = {}, []
     for code in codes:
         ent = cache.get(code)
-        if ent and ent.get('period') and _days_since(ent.get('updated', '')) <= FQ_TTL_DAYS:
+        if (ent and ent.get('period') and _days_since(ent.get('updated', '')) <= FQ_TTL_DAYS
+                and 'cash_ratio_ann' in ent):   # v3: 旧缓存缺年报净现比字段视为过期重抓
             out[code] = {k: v for k, v in ent.items() if k != 'updated'}
         else:
             need.append(code)

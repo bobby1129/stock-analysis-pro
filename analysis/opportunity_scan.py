@@ -1,22 +1,23 @@
 # -*- coding: utf-8 -*-
-"""新机会扫描 — OPPORTUNITY_SCAN_DESIGN.md (2026-11-18确认)
+"""新机会扫描 — OPPORTUNITY_SCAN_DESIGN.md (v3, 2026-12-17确认)
 
 短期信号(导火索) + 长期价值(目标) 双维度, 对未持仓机会票做LLM逻辑梳理。
 
-入池 (每日上限15只):
-  A. 新进TOP50 (优先, ≤10只): 当日成交额TOP50且近5个交易日未进榜
-     (口径同 generate_new_top50.py, cache_dates日期指针); 金融权重票不硬剔, 交LLM判skip
-  B. 点火首放低位 (补足至15): ignition_data事件卡片内 vol_tag=首放 且 p60≤50,
-     按事件top1往前取, 同事件内p60升序; 与A去重
-
-判定 (每票一次轻量LLM调用, 标题级催化不抓正文):
-  catalyst(催化归因) / signal_quality(短期信号) / value_rating+value_logic(长期价值)
-  / action(watchlist进自选·observe观察·skip放弃)
+v3统一池两级漏斗 (全程脚本化, LLM只在最后一环):
+  1. 合并去重: A类新进TOP50 + B类点火L1全触发池(full_pool, 含散票) → 统一池(~70-90只)
+     旧ignition文件无full_pool时B类降级二期逻辑(事件卡片内首放低位)
+  2. 基础富化: 腾讯批量实时 + K线分位/首放/形态(缺者补算) + 财务质量(全池)
+  3. 一票否决(脚本): 下跌中继/ST/一字板/无财务数据/K线不足
+  4. 五条硬筛(脚本, 2026-12-17决议): 净现比>0.5(最新期OR年报二选一)/毛利率>15%
+     /市值≥30亿/商誉净资产比≤30%(缺失=通过)/成交额≥2亿
+  5. 粗筛分排序(脚本0-100): 位置30+放量25+形态20+共振15+流动性10+负债率±3
+  6. TopN≤15 → 终局富化(主营/公告/新闻) → LLM判定(score/entry_trigger/action不动)
+  7. 展示: 粗筛分Top10完整卡片, 其余折叠列名; funnel漏斗统计落盘(试运行观测)
 
 - LLM: 复用 llm_interpret._call_llm_json (qwen3.6-flash/temp=0/config读key)
 - 缓存: cache/review_history/opportunity_cache_YYYYMMDD.json (输入hash不变0调用)
 - 降级: 单票失败输出纯数据行; 整体失败 result['opportunity_degraded']=True, 不阻塞
-- 红线: 成交额只用缓存/腾讯实时, K线备源只吃close/volume (AGENTS.md)
+- 红线: 成交额只用缓存/腾讯实时index37, K线备源只吃close/volume (AGENTS.md)
 """
 
 import os
@@ -36,14 +37,22 @@ if _DC not in sys.path:
 CACHE_DIR = os.path.join(_BASE, "cache", "review_history")
 IGNITION_DIR = os.path.join(_BASE, "output", "daily_content")
 
-MAX_TOTAL = 15       # 每日入池上限
-MAX_NEW_TOP50 = 10   # A类上限
-P60_LOW = 50         # B类低位阈值 (2026-11-18决议: 宽口径)
+MAX_TOTAL = 15       # 每日进LLM精判上限(粗筛分TopN)
+MAX_NEW_TOP50 = 10   # (降级模式)A类上限
+P60_LOW = 50         # (降级模式)B类低位阈值
 MAX_NEWS = 4         # 每票新闻标题数
 MAX_ANN = 4          # 每票公告标题数
 MAX_WATCHLIST = 3        # v2-A: watchlist每日限额 (极端日2)
 MAX_WATCHLIST_EXTREME = 2
 TRACK_DAYS = 20          # v2-D: 跨天追踪/战绩回看窗口(交易日)
+MAX_DISPLAY = 10         # v3: 报告完整卡片展示上限, 其余折叠列名(2026-12-17决议)
+
+# ── v3 五条硬筛阈值 (设计文档§9.4, 2026-12-17决议, 试运行观察) ──
+HARD_CASH_RATIO = 0.5      # 净现比 > 0.5 (最新报告期 OR 最近年报, 二选一通过)
+HARD_GROSS_MARGIN = 15.0   # 毛利率 > 15%
+HARD_MV_MIN = 30.0         # 总市值 ≥ 30亿
+HARD_GW_MAX = 30.0         # 商誉/净资产 ≤ 30% (缺失视为通过)
+HARD_AMOUNT_MIN_W = 20000  # 成交额 ≥ 2亿 (万元口径)
 
 _ACTIONS = ("watchlist", "observe", "skip")
 _SIGNALS = ("strong", "medium", "weak")
@@ -97,10 +106,11 @@ def _collect_new_top50(date_yyyymmdd, verbose=True):
     return out[:MAX_NEW_TOP50]
 
 
-# ── B类: 点火首放低位 ──
+# ── B类: 点火L1全触发池 (v3, full_pool) ──
 
-def _collect_ignition_burst(date_yyyymmdd, exclude_codes, verbose=True):
-    """点火事件卡片内首放低位股, 事件top1往前取, 同事件p60升序, 补足名额"""
+def _collect_full_pool(date_yyyymmdd, exclude_codes, verbose=True):
+    """v3: 读ignition_data full_pool(全L1触发池含散票, 已L3富化)。
+    旧文件无full_pool字段 → 降级二期逻辑(事件卡片内首放低位)。"""
     path = os.path.join(IGNITION_DIR, f"ignition_data_{date_yyyymmdd}.json")
     try:
         with open(path, encoding="utf-8") as f:
@@ -108,11 +118,54 @@ def _collect_ignition_burst(date_yyyymmdd, exclude_codes, verbose=True):
     except (OSError, json.JSONDecodeError):
         if verbose:
             print(f"  ⚠️ 无{date_yyyymmdd}点火数据, B类跳过")
-        return []
+        return [], False
+    full = data.get("full_pool")
+    if not full:
+        if verbose:
+            print(f"  ⚠️ 点火数据无full_pool(旧格式), B类降级二期逻辑")
+        return _collect_ignition_burst_legacy(data, exclude_codes, verbose), False
+    cands = []
+    for s in full:
+        if s.get("code") in exclude_codes:
+            continue
+        cands.append({
+            "source": "ignition_pool",
+            "event_rank": s.get("event_rank"),
+            "event_name": s.get("event_name") or "",
+            "code": s.get("code"),
+            "name": s.get("name", ""),
+            "price": s.get("price"),
+            "open": s.get("open"), "high": s.get("high"), "low": s.get("low"),
+            "change_pct": s.get("change_pct"),
+            "amount_w": s.get("amount_w"),       # 万元(腾讯实时index37口径)
+            "turnover": s.get("turnover"),
+            "volume_ratio": s.get("volume_ratio"),
+            "p60": s.get("p60"),
+            "p250": s.get("p250"),
+            "vol_tag": s.get("vol_tag"),
+            "shape": s.get("shape", ""),
+            "business": s.get("business", ""),
+            "concepts": (s.get("concepts") or [])[:5],
+            "is_limit_up": s.get("is_limit_up", False),
+            "lianban": s.get("lianban", 1),
+            "relay_suspect": s.get("relay_suspect"),
+            "drawdown": s.get("drawdown"),
+            "prior_20d": s.get("prior_20d"),
+        })
+    if verbose:
+        n_ev = sum(1 for c in cands if c["event_rank"])
+        print(f"  📥 B类点火全触发池: {len(cands)}只 (事件成员{n_ev} + 散票{len(cands)-n_ev})")
+    return cands, True
+
+
+def _collect_ignition_burst_legacy(data, exclude_codes, verbose=True):
+    """(降级) 二期逻辑: 事件卡片内 vol_tag=首放 且 p60≤50, 事件top1往前取"""
     cands = []
     for rank, ev in enumerate(data.get("events") or []):
         for s in ev.get("members") or []:
             if s.get("vol_tag") != "首放":
+                continue
+            if s.get("relay_suspect"):
                 continue
             p60 = s.get("p60")
             if p60 is None or p60 > P60_LOW:
@@ -127,7 +180,7 @@ def _collect_ignition_burst(date_yyyymmdd, exclude_codes, verbose=True):
                 "name": s.get("name", ""),
                 "price": s.get("price"),
                 "change_pct": s.get("change_pct"),
-                "amount_w": s.get("amount_w"),       # 万元(点火雷达已采集)
+                "amount_w": s.get("amount_w"),
                 "turnover": s.get("turnover"),
                 "volume_ratio": s.get("volume_ratio"),
                 "p60": p60,
@@ -140,7 +193,7 @@ def _collect_ignition_burst(date_yyyymmdd, exclude_codes, verbose=True):
             })
     cands.sort(key=lambda c: (c["event_rank"], c["p60"]))
     if verbose:
-        print(f"  📥 B类点火首放低位(p60≤{P60_LOW}): 候选{len(cands)}只")
+        print(f"  📥 B类(降级)点火首放低位(p60≤{P60_LOW}): 候选{len(cands)}只")
     return cands
 
 
@@ -187,19 +240,26 @@ def _batch_tencent(codes):
     return out
 
 
-def _enrich(cands, date_yyyymmdd, verbose=True):
-    """补齐行情/位置分位/主营。B类点火数据已富化的字段不重复采集。"""
-    import requests
+def _enrich_pool(cands, date_yyyymmdd, verbose=True):
+    """v3: 全池基础富化 — 腾讯实时 + K线分位/首放/形态(缺者补算) + 财务质量。
+    粗筛前需要这些维度; 主营/公告/新闻留给_enrich_final(仅TopN, 省时间省token)。"""
     codes = [c["code"] for c in cands]
     tx = _batch_tencent(codes)
     for c in cands:
         t = tx.get(c["code"], {})
-        for k in ("change_pct", "turnover", "total_mv", "pb", "volume_ratio", "pe", "price"):
+        for k in ("change_pct", "turnover", "total_mv", "pb", "volume_ratio",
+                  "pe", "price"):
             if c.get(k) is None and t.get(k) is not None:
                 c[k] = t[k]
+        # 成交额: A类缓存为元(amount), B类为万元(amount_w); 统一补amount_w(万,腾讯index37口径)
+        if c.get("amount_w") is None and c.get("amount"):
+            c["amount_w"] = c["amount"] / 1e4
 
-    # p60/p250: A类需现算(腾讯250日K线, 只吃close, 备源红线合规)
-    need_kline = [c for c in cands if c.get("p60") is None]
+    # K线维度补算: A类独有票(不在L1池)无p60/vol_tag/shape, 现算
+    # (只吃close/volume/OHLC, 备源红线合规; 首放/形态口径同l3_enrich)
+    need_kline = [c for c in cands if c.get("p60") is None or c.get("vol_tag") in (None, "?")]
+    if need_kline and verbose:
+        print(f"  📈 K线补算(p60/首放/形态): {len(need_kline)}只")
     if need_kline:
         try:
             from plans.industry_screener import tencent_kline, calc_price_percentile
@@ -209,16 +269,46 @@ def _enrich(cands, date_yyyymmdd, verbose=True):
             for c in need_kline:
                 try:
                     klines = tencent_kline(c["code"], days=260)
-                    price = None
-                    if klines:
+                    if klines and len(klines) >= 25:
                         price = float(klines[-1][2])
-                    c["p60"] = calc_price_percentile(klines, price, 60)
-                    c["p250"] = calc_price_percentile(klines, price, 250)
+                        c["p60"] = calc_price_percentile(klines, price, 60)
+                        c["p250"] = calc_price_percentile(klines, price, 250)
+                        vols = [float(k[5]) for k in klines]
+                        today_vol = vols[-1]
+                        hist = vols[:-1]
+                        burst_n = 0
+                        first_burst = False
+                        if len(hist) >= 20:
+                            base20 = sum(hist[-20:]) / 20
+                            if base20 > 0 and today_vol > base20 * 1.5:
+                                for j in range(len(hist) - 20, len(hist)):
+                                    if j < 20:
+                                        continue
+                                    b = sum(hist[j - 20:j]) / 20
+                                    if b > 0 and hist[j] > b * 1.5:
+                                        burst_n += 1
+                                first_burst = burst_n == 0
+                        c["vol_tag"] = "首放" if first_burst else f"第{burst_n + 1}次"
+                        c["burst_n"] = burst_n
                 except Exception:
                     pass
                 time.sleep(0.3)
 
-    # 主营: B类自带, A类走持久缓存(TTL180天)
+    # 财务质量(全池, 东财财务摘要持久缓存TTL90天; 旧缓存缺cash_ratio_ann自动重抓)
+    try:
+        from collectors.fin_quality import get_or_fetch_fin_quality
+        fq = get_or_fetch_fin_quality(codes, verbose=verbose)
+        for c in cands:
+            if c["code"] in fq:
+                c["fin"] = fq[c["code"]]
+    except Exception as e:
+        if verbose:
+            print(f"  ⚠️ 盈利质量采集失败(降级): {e}")
+    return cands
+
+
+def _enrich_final(cands, date_yyyymmdd, verbose=True):
+    """v3: 终局富化 — 主营 + 公告/新闻标题, 只对粗筛后TopN执行(省时间)"""
     a_codes = [c["code"] for c in cands if not c.get("business")]
     if a_codes:
         try:
@@ -230,18 +320,6 @@ def _enrich(cands, date_yyyymmdd, verbose=True):
         except Exception as e:
             if verbose:
                 print(f"  ⚠️ 主营采集失败(降级): {e}")
-
-    # 盈利质量(净现比/毛利率/净利同比等, 东财财务摘要, 持久缓存TTL90天) — 2026-12-04
-    try:
-        from collectors.fin_quality import get_or_fetch_fin_quality
-        fq = get_or_fetch_fin_quality([c["code"] for c in cands], verbose=False)
-        for c in cands:
-            if c["code"] in fq:
-                c["fin"] = fq[c["code"]]
-    except Exception as e:
-        if verbose:
-            print(f"  ⚠️ 盈利质量采集失败(降级): {e}")
-    # 公告/新闻标题 (东财, 同daily_report链路)
     try:
         from plans.daily_report import fetch_announcements, fetch_stock_news
     except Exception:
@@ -258,6 +336,132 @@ def _enrich(cands, date_yyyymmdd, verbose=True):
                 c["news"] = []
             time.sleep(0.5)
     return cands
+
+
+def _enrich(cands, date_yyyymmdd, verbose=True):
+    """(降级模式兼容) 旧接口: 基础+终局富化一把梭"""
+    _enrich_pool(cands, date_yyyymmdd, verbose=verbose)
+    return _enrich_final(cands, date_yyyymmdd, verbose=verbose)
+
+
+# ── v3: 一票否决 + 五条硬筛 + 粗筛分 (设计文档§9.3-9.5, 全脚本零LLM) ──
+
+def _veto_check(c):
+    """一票否决。返回None=通过, 否则死因字符串。"""
+    name = c.get("name") or ""
+    if name.startswith(("ST", "*ST", "退")):
+        return "ST/退市"
+    if c.get("relay_suspect"):
+        return f"下跌中继({c.get('relay_reason') or '嫌疑'})"
+    # 一字板: 涨停且开=高=低 (买不进; 普通涨停保留, 形态分降权)
+    o, h, l = c.get("open"), c.get("high"), c.get("low")
+    if c.get("is_limit_up") and o and h and l and o == h == l:
+        return "一字板买不进"
+    if c.get("p60") is None:
+        return "K线不足/上市<60日"
+    return None
+
+
+def _hard_check(c):
+    """五条硬筛(2026-12-17决议)。返回None=通过, 否则死因字符串(带实际数值)。"""
+    fin = c.get("fin")
+    if not fin:
+        return "无财务数据(次新/采集失败)"
+    # 1. 净现比>0.5: 最新报告期直接过; 为负/不达标时年报救回仅当净利同比≥0
+    #    (2026-12-17决议: 利润还在增长=回款节奏问题可救; 利润下滑+现金流为负=双杀不救)
+    cr, cr_ann = fin.get("cash_ratio"), fin.get("cash_ratio_ann")
+    np_yoy = fin.get("np_yoy")
+    latest_ok = cr is not None and cr > HARD_CASH_RATIO
+    ann_ok = (cr_ann is not None and cr_ann > HARD_CASH_RATIO
+              and np_yoy is not None and np_yoy >= 0)
+    if fin.get("loss") or not (latest_ok or ann_ok):
+        return (f"净现比{cr if cr is not None else '亏损'}/"
+                f"年报{cr_ann if cr_ann is not None else '—'}≤{HARD_CASH_RATIO}")
+    # 2. 毛利率>15% (底线, 最新报告期)
+    gm = fin.get("gross_margin")
+    if gm is None or gm <= HARD_GROSS_MARGIN:
+        return f"毛利率{gm if gm is not None else '—'}%≤{HARD_GROSS_MARGIN:.0f}%"
+    # 3. 总市值≥30亿
+    mv = c.get("total_mv")
+    if mv is None or mv < HARD_MV_MIN:
+        return f"市值{mv if mv is not None else '—'}亿<{HARD_MV_MIN:.0f}亿"
+    # 4. 商誉/净资产≤30% (缺失=通过, 无商誉是常态)
+    gw = fin.get("gw_ratio")
+    if gw is not None and gw > HARD_GW_MAX:
+        return f"商誉/净资产{gw}%>{HARD_GW_MAX:.0f}%"
+    # 5. 成交额≥2亿 (万口径; B类腾讯index37/A类新浪缓存换算, 严禁K线volume)
+    amt_w = c.get("amount_w")
+    if amt_w is None or amt_w < HARD_AMOUNT_MIN_W:
+        return f"成交额{(amt_w or 0)/1e4:.1f}亿<{HARD_AMOUNT_MIN_W/1e4:.0f}亿"
+    return None
+
+
+def _coarse_score(c):
+    """粗筛分0-100+分项明细 (设计文档§9.5, 权重为试运行初值, 战绩回头校准)"""
+    # 位置 30
+    p60 = c.get("p60") or 100
+    if p60 <= 30:
+        s_pos = 30
+    elif p60 <= 50:
+        s_pos = 21
+    elif p60 <= 70:
+        s_pos = 12
+    else:
+        s_pos = max(0, round(12 * (100 - p60) / 30))
+    # 放量质量 25 = vol_tag(16) + 量比(9)
+    vt = c.get("vol_tag") or "?"
+    s_vol = {"首放": 16}.get(vt, 10 if vt == "第2次" else 5)
+    vr = c.get("volume_ratio") or 0
+    if 2 <= vr <= 5:
+        s_vr = 9
+    elif 5 < vr <= 8:
+        s_vr = 5
+    elif vr > 8:
+        s_vr = 2
+    else:
+        s_vr = 4    # <2: A类未触发放量的成交额异动票
+    s_burst = s_vol + s_vr
+    # 当日形态 20
+    shape = c.get("shape") or ""
+    if "长阳点火" in shape:
+        s_shape = 18
+    elif c.get("is_limit_up"):
+        s_shape = 12          # 涨停: 买不进降权(但非一字板)
+    elif shape == "阳线" or "🔥涨停" in shape:
+        s_shape = 14 if shape == "阳线" else 12
+    elif shape in ("十字星",) or "长下影" in shape:
+        s_shape = 10
+    elif shape == "阴线":
+        s_shape = 6
+    elif "长上影" in shape:
+        s_shape = 3
+    else:
+        s_shape = 10          # 未知/A类无shape: 中性
+    # 板块共振 15
+    er = c.get("event_rank")
+    if er and er <= 2:
+        s_res = 15
+    elif er:
+        s_res = 11
+    elif c.get("source") == "ignition_pool":
+        s_res = 8             # L1触发散票
+    else:
+        s_res = 6             # A类纯成交额异动
+    # 流动性 10
+    to = c.get("turnover") or 0
+    if 5 <= to <= 15:
+        s_liq = 10
+    elif 3 <= to < 5 or 15 < to <= 25:
+        s_liq = 7
+    else:
+        s_liq = 4
+    # 负债率调节 ±3 (不作硬筛, 2026-12-17决议)
+    dr = (c.get("fin") or {}).get("debt_ratio")
+    s_debt = 3 if (dr is not None and dr <= 50) else (-3 if (dr is not None and dr > 70) else 0)
+    total = s_pos + s_burst + s_shape + s_res + s_liq + s_debt
+    detail = {"位置": s_pos, "放量": s_burst, "形态": s_shape,
+              "共振": s_res, "流动性": s_liq, "负债率": s_debt}
+    return max(0, min(100, total)), detail
 
 
 # ── LLM判定 ──
@@ -320,10 +524,18 @@ def _fmt_fin(c):
     elif fin.get("cash_ratio") is not None:
         ocf_neg = (fin.get("ocf") or 0) < 0
         cr = fin["cash_ratio"]
-        if ocf_neg:
-            parts.append(f"净现比{cr}(经营现金流为负⚠️利润无现金支撑)")
+        cr_ann = fin.get("cash_ratio_ann")
+        if ocf_neg or cr <= 0.5:
+            # 最新期不达标但通过年报救回(净利同比≥0, 2026-12-17决议): 展示通过路径
+            if cr_ann is not None and cr_ann > 0.5:
+                parts.append(f"净现比{cr}⚠(当期现金流弱, 年报净现比{cr_ann}达标救回"
+                             f"{'、利润仍在增长属节奏问题' if (fin.get('np_yoy') or 0) >= 0 else ''})")
+            elif ocf_neg:
+                parts.append(f"净现比{cr}(经营现金流为负⚠️利润无现金支撑)")
+            else:
+                parts.append(f"净现比{cr}(现金流弱于利润)")
         else:
-            parts.append(f"净现比{cr}({'利润现金支撑好' if cr >= 1 else '现金流弱于利润'})")
+            parts.append(f"净现比{cr}(利润现金支撑好)")
     if fin.get("np_yoy") is not None:
         parts.append(f"归母净利同比{fin['np_yoy']:+.1f}%")
     if fin.get("gross_margin") is not None:
@@ -339,11 +551,19 @@ def _build_prompt(c):
     if c["source"] == "new_top50":
         amt = c.get("amount")
         src = f"新进成交额TOP50 (成交额{_fmt_num((amt or 0)/1e8)}亿, 近5日首次进榜)"
-    else:
-        src = (f"点火雷达TOP{c.get('event_rank')}事件「{c.get('event_name')}」内首放股 "
-               f"(首次放量, 形态: {c.get('shape') or '—'}"
+    elif c.get("event_rank"):
+        src = (f"点火雷达TOP{c.get('event_rank')}事件「{c.get('event_name')}」成员 "
+               f"(放量: {c.get('vol_tag') or '—'}, 形态: {c.get('shape') or '—'}"
                f"{', 涨停' if c.get('is_limit_up') else ''}"
                f"{', 连板' + str(c.get('lianban')) if (c.get('lianban') or 1) > 1 else ''})")
+    elif c["source"] == "ignition_pool":
+        src = (f"点火雷达L1放量触发(散票, 未聚成事件) "
+               f"(放量: {c.get('vol_tag') or '—'}, 形态: {c.get('shape') or '—'}"
+               f"{', 涨停' if c.get('is_limit_up') else ''}"
+               f"{', 连板' + str(c.get('lianban')) if (c.get('lianban') or 1) > 1 else ''})")
+    else:
+        src = (f"点火首放低位股 (TOP{c.get('event_rank')}事件「{c.get('event_name')}」, "
+               f"形态: {c.get('shape') or '—'})")
     ann = "\n".join(f'- [{a.get("date")}] {a.get("title")}'
                     for a in (c.get("announcements") or [])) or "(无)"
     news = "\n".join(f'- [{n.get("date")}] {n.get("title")} ({n.get("media", "")})'
@@ -529,33 +749,112 @@ def _watchlist_performance(date_yyyymmdd, verbose=True):
 # ── 主入口 ──
 
 def collect_candidates(date_yyyymmdd, verbose=True):
-    """入池: A类新进TOP50(≤10) + B类点火首放低位(补足15)"""
+    """v3: 统一池 = A类新进TOP50 + B类点火全触发池, 合并去重(同票保留B类富化数据,
+    标also_new_top50)。旧点火文件无full_pool时降级二期逻辑。
+    返回 (cands, funnel) — funnel为试运行观测统计。"""
     a = _collect_new_top50(date_yyyymmdd, verbose=verbose)
     a_codes = set(c["code"] for c in a)
-    b = _collect_ignition_burst(date_yyyymmdd, a_codes, verbose=verbose)
-    b = b[: max(0, MAX_TOTAL - len(a))]
-    cands = a + b
+    b, is_v3 = _collect_full_pool(date_yyyymmdd, exclude_codes=set(), verbose=verbose)
+    b_codes = set(c["code"] for c in b)
+
+    funnel = {"mode": "v3" if is_v3 else "legacy",
+              "a_total": len(a), "b_total": len(b),
+              "merged": 0, "veto": {}, "hard": {}, "passed": 0, "topn": 0}
+
+    # 合并去重: B类数据更全(L3已富化), 同票以B为主并标记A身份
+    merged = []
+    for c in b:
+        if c["code"] in a_codes:
+            c["also_new_top50"] = True
+            # A类缓存的成交额(元)兜底B类amount_w缺失
+            a_item = next((x for x in a if x["code"] == c["code"]), None)
+            if a_item and c.get("amount_w") is None and a_item.get("amount"):
+                c["amount_w"] = a_item["amount"] / 1e4
+        merged.append(c)
+    for c in a:
+        if c["code"] not in b_codes:
+            c["also_new_top50"] = True
+            merged.append(c)
+    funnel["merged"] = len(merged)
+    if not is_v3:
+        merged = merged[:MAX_TOTAL]   # 降级模式: 沿用二期截断
     if verbose:
-        print(f"  🔭 机会池合计: {len(cands)}只 (A类{len(a)} + B类{len(b)})")
-    return cands
+        print(f"  🔭 统一池合并去重: {len(merged)}只 (A类{len(a)} + B类{len(b)}, "
+              f"重叠{len(a_codes & b_codes)}) [mode={funnel['mode']}]")
+    return merged, funnel
+
+
+def _run_funnel(cands, funnel, is_v3, verbose=True):
+    """v3漏斗: 全池富化 → 一票否决 → 五条硬筛 → 粗筛分排序 → TopN截断。
+    降级模式(legacy)直接走旧路(富化后全进LLM, 上限15)。返回进LLM的候选。"""
+    if verbose:
+        print(f"  🔭 基础富化(行情/K线/财务, 全池{len(cands)}只)…")
+    _enrich_pool(cands, None, verbose=verbose)
+    if not is_v3:
+        return cands[:MAX_TOTAL]
+
+    survivors = []
+    for c in cands:
+        why = _veto_check(c)
+        if why:
+            funnel["veto"].setdefault(why.split("(")[0], []).append(
+                f"{c.get('name')}:{why}")
+            c["_rejected"] = why
+            continue
+        why = _hard_check(c)
+        if why:
+            key = "其他"
+            for prefix, label in (("净现比", "净现比≤0.5"), ("毛利率", "毛利率≤15%"),
+                                  ("市值", "市值<30亿"), ("商誉", "商誉>30%"),
+                                  ("成交额", "成交额<2亿"), ("无财务数据", "无财务数据")):
+                if why.startswith(prefix):
+                    key = label
+                    break
+            funnel["hard"].setdefault(key, []).append(f"{c.get('name')}:{why}")
+            c["_rejected"] = why
+            continue
+        survivors.append(c)
+    for c in survivors:
+        c["coarse_score"], c["coarse_detail"] = _coarse_score(c)
+    survivors.sort(key=lambda c: -c["coarse_score"])
+    funnel["passed"] = len(survivors)
+    topn = survivors[:MAX_TOTAL]
+    funnel["topn"] = len(topn)
+    if verbose:
+        nveto = sum(len(v) for v in funnel["veto"].values())
+        nhard = sum(len(v) for v in funnel["hard"].values())
+        print(f"  🔭 漏斗: 统一池{funnel['merged']} → 否决-{nveto} → 硬筛-{nhard} "
+              f"→ 通过{funnel['passed']} → TopN {len(topn)}")
+        for k, v in funnel["veto"].items():
+            print(f"     [否决] {k}: {len(v)}只")
+        for k, v in funnel["hard"].items():
+            print(f"     [硬筛] {k}: {len(v)}只")
+        if topn:
+            print(f"     粗筛分Top5: " + ", ".join(
+                f"{c.get('name')}{c['coarse_score']}" for c in topn[:5]))
+    return topn
 
 
 def attach_opportunity(result, verbose=True):
     """daily_report.run() 7f步挂载。result['opportunity_scan'] = {date, candidates, ...}, 每票带judge。
-    v2: watchlist限额(A) + score排序(A) + 跨天追踪(D) + 历史战绩(D) + 极端日门控(E)。
+    v3: 统一池粗筛漏斗(脚本) + TopN LLM精判 + 展示限额(Top10卡片, 其余折叠)。
+    v2保留: watchlist限额(A) + score排序(A) + 跨天追踪(D) + 历史战绩(D) + 极端日门控(E)。
     任何异常降级不抛出。"""
     date = result.get("date") or datetime.now().strftime("%Y%m%d")
     try:
-        cands = collect_candidates(date, verbose=verbose)
+        cands, funnel = collect_candidates(date, verbose=verbose)
         if not cands:
-            result["opportunity_scan"] = {"date": date, "candidates": []}
+            result["opportunity_scan"] = {"date": date, "candidates": [],
+                                          "funnel": funnel}
             return result
+        is_v3 = funnel.get("mode") == "v3"
+        topn = _run_funnel(cands, funnel, is_v3, verbose=verbose)
         if verbose:
-            print(f"  🔭 富化行情/主营/公告新闻…")
-        _enrich(cands, date, verbose=verbose)
+            print(f"  🔭 终局富化(主营/公告/新闻, TopN {len(topn)}只)…")
+        _enrich_final(topn, date, verbose=verbose)
         cache = _load_cache(date)
         degraded = False
-        for c in cands:
+        for c in topn:
             c["_date"] = date
             judge = _judge_one(c, cache, verbose=verbose)
             if judge is None:
@@ -568,7 +867,7 @@ def attach_opportunity(result, verbose=True):
         cap = MAX_WATCHLIST_EXTREME if extreme_day else MAX_WATCHLIST
 
         # v2-A: watchlist限额 — 按score降序保留前cap只, 超额降observe
-        wl = sorted([c for c in cands if (c.get("judge") or {}).get("action") == "watchlist"],
+        wl = sorted([c for c in topn if (c.get("judge") or {}).get("action") == "watchlist"],
                     key=lambda c: -(c["judge"].get("score") or 0))
         for c in wl[cap:]:
             c["judge"]["action"] = "observe"
@@ -579,20 +878,32 @@ def attach_opportunity(result, verbose=True):
 
         # v2-D: 跨天追踪标注
         try:
-            _annotate_track(cands, _load_track_history(date))
+            _annotate_track(topn, _load_track_history(date))
         except Exception as e:
             if verbose:
                 print(f"  ⚠️ 跨天追踪失败(降级): {e}")
 
-        # 排序: watchlist > observe > skip, 组内score降序 (v2-A); score缺失(降级票)排组尾
+        # 排序: watchlist > observe > skip, 组内judge score降序(v2), 再coarse降序(v3)
         order = {"watchlist": 0, "observe": 1, "skip": 2}
-        cands.sort(key=lambda c: (
+        topn.sort(key=lambda c: (
             order.get((c.get("judge") or {}).get("action"), 3),
             -((c.get("judge") or {}).get("score") or 0),
-            0 if c["source"] == "new_top50" else 1,
-            -(c.get("amount") or 0),
+            -(c.get("coarse_score") or 0),
         ))
-        scan = {"date": date, "candidates": cands,
+
+        # v3展示限额(2026-12-17决议): 非skip按上述排序取前MAX_DISPLAY出完整卡片,
+        # 其余(超额非skip + 全部skip)集中折叠只列名称
+        shown = 0
+        for c in topn:
+            act = (c.get("judge") or {}).get("action")
+            if act in ("watchlist", "observe") and shown < MAX_DISPLAY:
+                c["display_full"] = True
+                shown += 1
+            else:
+                c["display_full"] = False
+        funnel["display_full"] = shown
+
+        scan = {"date": date, "candidates": topn, "funnel": funnel,
                 "extreme_day": extreme_day, "watchlist_cap": cap}
         # v2-D: 历史watchlist战绩 (批量行情已缓存友好, 失败降级None)
         try:

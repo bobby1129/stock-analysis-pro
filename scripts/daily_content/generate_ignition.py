@@ -542,6 +542,25 @@ def l3_enrich(members):
             s['shape'] = '十字星'
         else:
             s['shape'] = '阳线' if c > o else '阴线'
+
+        # ── 方案C: 下跌中继嫌疑 (2026-11-28, IGNITION_RADAR_DESIGN.md §9.1.2 三次验证, 阶段性方案) ──
+        # 与 analysis/ignition_backtest.py _relay_flags_from_klines 同口径:
+        #   半山腰 = 距250日最高收盘回撤 -45%~-30%; 温和阴跌 = 信号日前20日净涨跌 -15%~-5%
+        hist_c = [float(k[2]) for k in klines[:-1]]   # 信号日前收盘序列(不含当日长阳)
+        s['drawdown'] = s['prior_20d'] = None
+        s['relay_suspect'] = None
+        s['relay_reason'] = ''
+        if len(hist_c) >= 21:
+            h250 = max(hist_c[-250:])
+            s['drawdown'] = round((hist_c[-1] / h250 - 1) * 100, 1)
+            s['prior_20d'] = round((hist_c[-1] / hist_c[-21] - 1) * 100, 1)
+            reasons = []
+            if -45 < s['drawdown'] <= -30:
+                reasons.append('半山腰')
+            if -15 <= s['prior_20d'] < -5:
+                reasons.append('温和阴跌')
+            s['relay_suspect'] = bool(reasons)
+            s['relay_reason'] = '+'.join(reasons)
         time.sleep(0.6)
 
 
@@ -787,6 +806,10 @@ def main():
     print("\n=== L3 位置/首放/形态 ===")
     for e in events:
         l3_enrich(e['members'])   # 已富化的自动跳过
+    # v3(2026-12-17, OPPORTUNITY_SCAN_DESIGN §9.1): 散票也做L3富化,
+    # 机会扫描统一池要全L1触发池的首放/位置/形态数据(此前散票直接丢弃)
+    print(f"  散票L3富化: {len(isolated)}只")
+    l3_enrich(isolated)
 
     print("\n=== L4 催化 ===")
     catalysts = l4_catalyst(events)
@@ -794,11 +817,12 @@ def main():
         for it in c['items']:
             print(f"  {n}: [{it['source']}] {it['text']}")
 
-    # ── 结论标签 ──
+    # ── 结论标签 (方案C 2026-11-28: 下跌中继嫌疑票不计入good, 与卡片剔除口径一致) ──
     for e in events:
         ms = e['main_members']
         good = sum(1 for s in ms if (s.get('p60') is not None and s['p60'] < 70
-                                     and s.get('vol_tag') == '首放'))
+                                     and s.get('vol_tag') == '首放'
+                                     and not s.get('relay_suspect')))
         bad = sum(1 for s in ms if (s.get('p60') is not None and s['p60'] > 70
                                     and s.get('vol_tag', '').startswith('第')
                                     and int(re.sub(r'\D', '', s.get('vol_tag') or '2') or 2) >= 2))
@@ -869,6 +893,38 @@ def main():
         for e in events:
             e.setdefault('board_vr', None)
 
+    # ── v3(2026-12-17): full_pool落盘 — 全L1触发池(事件成员+散票)统一L3数据,
+    # 供 opportunity_scan 统一池粗筛(OPPORTUNITY_SCAN_DESIGN §9.1)。
+    # 事件归属: 取排名最靠前的事件(一只票可能挂多个事件卡片) ──
+    ev_of = {}
+    for rank, e in enumerate(events):
+        for s in e['members']:
+            if s['symbol'] not in ev_of:
+                ev_of[s['symbol']] = (rank + 1, e['name'])
+    full_pool = []
+    seen_syms = set()
+    for s in pool:
+        if s['symbol'] in seen_syms:
+            continue
+        seen_syms.add(s['symbol'])
+        er = ev_of.get(s['symbol'])
+        full_pool.append({
+            'symbol': s['symbol'], 'code': s.get('code'), 'name': s.get('name'),
+            'price': s.get('price'), 'open': s.get('open'),
+            'high': s.get('high'), 'low': s.get('low'),
+            'change_pct': s.get('change_pct'), 'amount_w': s.get('amount_w'),
+            'turnover': s.get('turnover'), 'volume_ratio': s.get('volume_ratio'),
+            'is_limit_up': s.get('is_limit_up', False), 'lianban': s.get('lianban', 1),
+            'vol_tag': s.get('vol_tag'), 'burst_n': s.get('burst_n'),
+            'p60': s.get('p60'), 'p250': s.get('p250'), 'shape': s.get('shape', ''),
+            'drawdown': s.get('drawdown'), 'prior_20d': s.get('prior_20d'),
+            'relay_suspect': s.get('relay_suspect'),
+            'business': s.get('business', ''),
+            'concepts': (s.get('concepts_clean') or s.get('concepts') or [])[:5],
+            'event_rank': er[0] if er else None,
+            'event_name': er[1] if er else None,
+        })
+
     # ── 中间数据落盘(调试/回测) ──
     os.makedirs(_OUTPUT_DIR, exist_ok=True)
     dump = {
@@ -880,6 +936,7 @@ def main():
         'isolated': [{'symbol': s['symbol'], 'name': s['name'],
                       'change_pct': s['change_pct'], 'volume_ratio': s['volume_ratio']}
                      for s in isolated[:20]],
+        'full_pool': full_pool,
         'lianban': {'zt_count': limit_stats['zt_count'], 'dt_count': limit_stats['dt_count']},
     }
     dump_path = os.path.join(_OUTPUT_DIR, f'ignition_data_{date_str}.json')
