@@ -726,11 +726,16 @@ body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; 
 {% set perf = opp.history_perf %}
 {% if perf and perf['items'] %}
 <div class="opp-perf">
-<div class="perf-title">📈 历史watchlist战绩（近20日首推→今日）: <span style="color:{{ '#e74c3c' if perf.avg_pct > 0 else '#27ae60' }}">{{ perf.win }}/{{ perf.total }}上涨 · 平均{{ "{:+.2f}%".format(perf.avg_pct) }}</span></div>
+<div class="perf-title">📈 历史watchlist战绩（近20日首推, 分层观察）: <span style="color:{{ '#e74c3c' if perf.avg_pct > 0 else '#27ae60' }}">{{ perf.win }}/{{ perf.total }}上涨 · 至今平均{{ "{:+.2f}%".format(perf.avg_pct) }}</span></div>
+{% if perf.stages is defined %}
+<div style="font-size:11px;color:#666;margin:2px 0 6px;">
+{% for s in perf.stages %}{% if s.n %}<span style="margin-right:10px;">{{ s.label }}: <b style="color:{{ '#e74c3c' if s.avg_pct and s.avg_pct > 0 else '#27ae60' }}">{{ s.win }}/{{ s.n }}上涨 · {{ "{:+.2f}%".format(s.avg_pct) }}</b></span>{% else %}<span style="margin-right:10px;color:#bbb;">{{ s.label }}: 样本不足</span>{% endif %}{% endfor %}
+</div>
+{% endif %}
 <table>
-<tr><th>股票</th><th>首推日</th><th>首推价</th><th>现价</th><th>涨跌</th></tr>
+<tr><th>股票</th><th>首推日</th><th>首推价</th><th>现价</th><th>次日</th><th>3日</th><th>5日</th><th>至今</th></tr>
 {% for it in perf['items'] %}
-<tr><td>{{ it.name }}({{ it.code }})</td><td>{{ it.first_date[4:6] }}-{{ it.first_date[6:] }}</td><td>{{ "%.2f" % it.first_price }}</td><td>{{ "%.2f" % it.now_price }}</td><td style="color:{{ '#e74c3c' if it.pct > 0 else '#27ae60' if it.pct < 0 else '#999' }};font-weight:600;">{{ "{:+.2f}%".format(it.pct) }}</td></tr>
+<tr><td>{{ it.name }}({{ it.code }})</td><td>{{ it.first_date[4:6] }}-{{ it.first_date[6:] }}</td><td>{{ "%.2f" % it.first_price }}</td><td>{{ "%.2f" % it.now_price }}</td>{% for key in ['p1','p3','p5'] %}{% set v = it[key] if it[key] is defined else none %}<td style="color:{{ '#e74c3c' if v is not none and v > 0 else '#27ae60' if v is not none and v < 0 else '#bbb' }};">{{ "{:+.2f}%".format(v) if v is not none else "—" }}</td>{% endfor %}<td style="color:{{ '#e74c3c' if it.pct > 0 else '#27ae60' if it.pct < 0 else '#999' }};font-weight:600;">{{ "{:+.2f}%".format(it.pct) }}</td></tr>
 {% endfor %}
 </table>
 </div>

@@ -701,9 +701,42 @@ def _annotate_track(cands, history):
             c["since_first_pct"] = round((cp - fp) / fp * 100, 2)
 
 
+def _stage_returns(code, first_date, first_price):
+    """按首推日T0对齐交易日, 返回 {1: T+1收盘涨幅%, 3: ..., 5: ...} (未满天数=None)。
+    K线只吃close (红线合规)。腾讯K线失败返回 {}。"""
+    out = {}
+    try:
+        from plans.industry_screener import tencent_kline
+        klines = tencent_kline(code, days=60)
+    except Exception:
+        return out
+    if not klines or len(klines) < 2:
+        return out
+    d0 = f"{first_date[:4]}-{first_date[4:6]}-{first_date[6:]}"
+    # 基准: 首推日当天K线(或其后第一根); T+N = 基准后第N根交易日收盘
+    base = None
+    for i, k in enumerate(klines):
+        if str(k[0]) >= d0:
+            base = i
+            break
+    if base is None or not first_price:
+        return out
+    for n in (1, 3, 5):
+        j = base + n
+        if j < len(klines):
+            try:
+                c = float(klines[j][2])
+                out[n] = round((c - first_price) / first_price * 100, 2)
+            except (TypeError, ValueError, IndexError):
+                pass
+    return out
+
+
 def _watchlist_performance(date_yyyymmdd, verbose=True):
     """历史watchlist战绩: 近TRACK_DAYS日曾判watchlist的票(不含当日), 首推价→今日现价。
-    返回 {win, total, avg_pct, items:[{code,name,first_date,first_price,now_price,pct}]}"""
+    v4分层(2026-12-25): 每票按首推日T0对齐交易日增算 T+1/T+3/T+5 收盘涨幅,
+    stages汇总各档胜率/均收益(未满天数不计入), 用于判定推荐的有效持有期。
+    返回 {win, total, avg_pct, stages:[{label,n,win,avg_pct}], items:[...含p1/p3/p5]}"""
     try:
         from analysis.review_history import load_recent
         recs = load_recent(0, before=date_yyyymmdd)[-TRACK_DAYS:]
@@ -726,23 +759,45 @@ def _watchlist_performance(date_yyyymmdd, verbose=True):
     codes = list(first_map.keys())
     tx = _batch_tencent(codes)
     items, wins = [], 0
+    stage_acc = {1: [], 3: [], 5: []}   # 档位 -> 涨幅样本列表
     for code, info in first_map.items():
         now_price = (tx.get(code) or {}).get("price")
         if not now_price or not info["price"]:
             continue
         pct = round((now_price - info["price"]) / info["price"] * 100, 2)
-        items.append({"code": code, "name": info["name"], "first_date": info["date"],
-                      "first_price": info["price"], "now_price": now_price, "pct": pct})
+        st = _stage_returns(code, info["date"], info["price"])
+        it = {"code": code, "name": info["name"], "first_date": info["date"],
+              "first_price": info["price"], "now_price": now_price, "pct": pct,
+              "p1": st.get(1), "p3": st.get(3), "p5": st.get(5)}
+        items.append(it)
+        for n in (1, 3, 5):
+            if st.get(n) is not None:
+                stage_acc[n].append(st[n])
         if pct > 0:
             wins += 1
     items.sort(key=lambda x: -x["pct"])
     if not items:
         return None
+    stages = []
+    for label, n in (("次日", 1), ("3日", 3), ("5日", 5)):
+        vals = stage_acc[n]
+        if vals:
+            stages.append({"label": label, "n": len(vals),
+                           "win": sum(1 for v in vals if v > 0),
+                           "avg_pct": round(sum(vals) / len(vals), 2)})
+        else:
+            stages.append({"label": label, "n": 0, "win": 0, "avg_pct": None})
+    # 至今档 = 全部item的pct
+    stages.append({"label": "至今", "n": len(items), "win": wins,
+                   "avg_pct": round(sum(i["pct"] for i in items) / len(items), 2)})
     perf = {"win": wins, "total": len(items),
             "avg_pct": round(sum(i["pct"] for i in items) / len(items), 2),
-            "items": items}
+            "stages": stages, "items": items}
     if verbose:
-        print(f"  🔭 历史watchlist战绩: {perf['win']}/{perf['total']} 上涨, 平均{perf['avg_pct']:+.2f}%")
+        stage_str = " ".join(
+            f"{s['label']}:{s['win']}/{s['n']}({s['avg_pct']:+.2f}%)" if s["n"] else f"{s['label']}:-"
+            for s in stages)
+        print(f"  🔭 历史watchlist战绩(分层): {stage_str}")
     return perf
 
 
